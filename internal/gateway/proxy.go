@@ -14,7 +14,16 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/EJCrystal/PrismLLM-Go/internal/client"
+	"github.com/EJCrystal/PrismLLM-Go/internal/config"
+	"github.com/EJCrystal/PrismLLM-Go/internal/credential"
+	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
 	"github.com/EJCrystal/PrismLLM-Go/internal/protocol"
+	"github.com/EJCrystal/PrismLLM-Go/internal/redaction"
+	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
+	"github.com/EJCrystal/PrismLLM-Go/internal/routing"
+	"github.com/EJCrystal/PrismLLM-Go/internal/store"
+	"github.com/EJCrystal/PrismLLM-Go/internal/usage"
 )
 
 type proxyTurn struct {
@@ -22,15 +31,15 @@ type proxyTurn struct {
 	r                              *http.Request
 	w                              http.ResponseWriter
 	ws                             *responsesSocket
-	client                         *ClientKey
-	log                            requestLog
-	trace                          fields
+	client                         *client.Key
+	log                            requestlog.Entry
+	trace                          *routing.Trace
 	session, affinity, traceparent string
 	committed                      bool
 	bytesOut                       int64
-	mask                           *redaction
+	mask                           *redaction.Session
 	search                         *searchPlan
-	clientLease, upstreamLease     quotaLease
+	clientLease, upstreamLease     usage.Lease
 }
 
 type proxyFailure struct {
@@ -43,7 +52,7 @@ type proxyFailure struct {
 func failure(status int, code, msg string) *proxyFailure {
 	return &proxyFailure{status: status, code: code, message: msg}
 }
-func bodyLimit() int { return envInt("REQUEST_BODY_LIMIT_BYTES", 10<<20) }
+func bodyLimit() int { return config.Int("REQUEST_BODY_LIMIT_BYTES", 10<<20) }
 
 func (s *Server) registerProxy(m *http.ServeMux) {
 	m.HandleFunc("GET /v1/models", s.models)
@@ -63,18 +72,18 @@ func (s *Server) registerProxy(m *http.ServeMux) {
 var tracePattern = regexp.MustCompile("^00-([a-f0-9]{32})-([a-f0-9]{16})-([a-f0-9]{2})$")
 
 func (s *Server) newTurn(w http.ResponseWriter, r *http.Request, p string, ws *responsesSocket) *proxyTurn {
-	id := newID()
-	traceID, flags := strings.ReplaceAll(newID(), "-", ""), "01"
+	id := store.NewID()
+	traceID, flags := strings.ReplaceAll(store.NewID(), "-", ""), "01"
 	if match := tracePattern.FindStringSubmatch(r.Header.Get("traceparent")); match != nil && strings.Trim(match[1], "0") != "" && strings.Trim(match[2], "0") != "" {
 		traceID, flags = match[1], match[3]
 	}
-	parent := "00-" + traceID + "-" + strings.ReplaceAll(newID(), "-", "")[:16] + "-" + flags
+	parent := "00-" + traceID + "-" + strings.ReplaceAll(store.NewID(), "-", "")[:16] + "-" + flags
 	if ws == nil {
 		w.Header().Set("X-Request-Id", id)
 		w.Header().Set("X-Trace-Id", traceID)
 		w.Header().Set("traceparent", parent)
 	}
-	return &proxyTurn{server: s, r: r, w: w, ws: ws, traceparent: parent, log: requestLog{RequestID: id, TraceID: traceID, CreatedAt: nowMS(), ClientIP: s.sourceIP(r), ClientUserAgent: r.UserAgent(), Protocol: p, Alias: "unknown", FailureStage: "request"}}
+	return &proxyTurn{server: s, r: r, w: w, ws: ws, traceparent: parent, log: requestlog.Entry{RequestID: id, TraceID: traceID, CreatedAt: time.Now().UnixMilli(), ClientIP: s.sourceIP(r), ClientUserAgent: r.UserAgent(), Protocol: p, Alias: "unknown", FailureStage: "request"}}
 }
 
 func (f *proxyFailure) envelope(p string) fields {
@@ -100,9 +109,9 @@ func (f *proxyFailure) respond(w http.ResponseWriter, p string) {
 	if f.retryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(f.retryAfter))
 	}
-	writeJSON(w, f.status, f.envelope(p))
+	httpapi.JSON(w, f.status, f.envelope(p))
 }
-func (s *Server) authenticate(r *http.Request, p string) (*ClientKey, *proxyFailure) {
+func (s *Server) authenticate(r *http.Request, p string) (*client.Key, *proxyFailure) {
 	if s.stopping.Load() {
 		return nil, failure(503, "gateway_shutting_down", "网关正在停止")
 	}
@@ -123,7 +132,7 @@ func (s *Server) authenticate(r *http.Request, p string) (*ClientKey, *proxyFail
 	if !strings.HasPrefix(raw, "sk-gw-") {
 		return nil, denied
 	}
-	k, err := s.lookupClient(r.Context(), raw)
+	k, err := s.clients.Lookup(r.Context(), raw)
 	if err != nil {
 		return nil, storageFailure(err)
 	}
@@ -149,7 +158,7 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 		f.respond(w, p)
 		return
 	}
-	routes, err := s.catalog(r.Context())
+	routes, err := s.routing.Catalog(r.Context())
 	if err != nil {
 		storageFailure(err).respond(w, p)
 		return
@@ -159,14 +168,14 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 		if !client.AllowsModel(id) {
 			continue
 		}
-		for _, c := range route.pool {
-			if c.selectable() != "" || c.policy.Disabled || !client.AllowsRoute(c.channel.ID, c.key.ID) {
+		for _, c := range route.Pool {
+			if c.Selectable() != "" || c.Policy.Disabled || !client.AllowsRoute(c.Channel.ID, c.Key.ID) {
 				continue
 			}
-			if p == protocol.Gemini && !c.supports(p) {
+			if p == protocol.Gemini && !c.Supports(p) {
 				continue
 			}
-			if p == "" && c.channel.RequestPassthrough && !slices.ContainsFunc(c.protocols, func(name string) bool { return name != protocol.Gemini }) {
+			if p == "" && c.Channel.RequestPassthrough && !slices.ContainsFunc(c.Protocols, func(name string) bool { return name != protocol.Gemini }) {
 				continue
 			}
 			ids = append(ids, id)
@@ -183,16 +192,16 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if p == protocol.Gemini {
-		writeJSON(w, 200, fields{"models": items})
+		httpapi.JSON(w, 200, fields{"models": items})
 		return
 	}
-	writeJSON(w, 200, fields{"object": "list", "data": items})
+	httpapi.JSON(w, 200, fields{"object": "list", "data": items})
 }
 
 func (t *proxyTurn) serve(frame []byte) *proxyFailure {
 	s, l := t.server, &t.log
 	s.requests.Add(1)
-	ctx, cancel := context.WithTimeout(t.r.Context(), milliseconds("TOTAL_TIMEOUT_MS", 600000))
+	ctx, cancel := context.WithTimeout(t.r.Context(), config.Milliseconds("TOTAL_TIMEOUT_MS", 600000))
 	defer cancel()
 	t.r = t.r.WithContext(ctx)
 	f := t.execute(frame)
@@ -210,16 +219,16 @@ func (t *proxyTurn) serve(frame []byte) *proxyFailure {
 	} else {
 		l.FailureStage = ""
 	}
-	l.TotalMs = nowMS() - l.CreatedAt
-	t.endTrace()
-	id, err := s.finishUsage(ctx, *l, t.clientLease, t.upstreamLease)
+	l.TotalMs = time.Now().UnixMilli() - l.CreatedAt
+	t.trace.End(t.bytesOut)
+	id, err := s.usage.Finish(ctx, *l, t.clientLease, t.upstreamLease)
 	if err != nil {
 		log.Printf("request %s settlement: %v", l.RequestID, err)
 	}
 	if t.mask != nil {
 		finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer stop()
-		if err := s.finishRedaction(finish, t.mask, l, id); err != nil {
+		if err := s.redaction.Finish(finish, t.mask, l, id); err != nil {
 			log.Printf("redaction recording: %v", err)
 		}
 	}
@@ -245,14 +254,14 @@ func (t *proxyTurn) execute(frame []byte) *proxyFailure {
 	if len(frame) > bodyLimit() {
 		return failure(413, "request_too_large", "请求体超过大小限制")
 	}
-	data, err := decodeRedactionObject(frame)
+	data, err := httpapi.DecodeObject(frame)
 	if err != nil || !utf8.Valid(frame) {
 		return failure(400, "invalid_json", "请求体必须是 JSON 对象")
 	}
 	if f = t.readOptions(data); f != nil {
 		return f
 	}
-	t.mask, err = s.redactRequest(ctx, frame, client.ID, t.session)
+	t.mask, err = s.redaction.Redact(ctx, frame, client.ID, t.session)
 	if err != nil {
 		return failure(503, "redaction_unavailable", "脱敏服务暂不可用")
 	}
@@ -270,12 +279,12 @@ func (t *proxyTurn) execute(frame []byte) *proxyFailure {
 			return storageFailure(err)
 		}
 	}
-	release, reason, after := s.admit(client.ID, "", l.Alias, client.Limits)
+	release, reason, after := s.routing.Admit(client.ID, "", l.Alias, client.Limits)
 	if release == nil {
 		return &proxyFailure{status: 429, code: reason, message: "调用方请求过于频繁", retryAfter: after}
 	}
 	defer release()
-	t.clientLease, err = s.reserveDaily(ctx, client.ID, false)
+	t.clientLease, err = s.usage.Reserve(ctx, client.ID, false)
 	if err != nil {
 		return storageFailure(err)
 	}
@@ -352,9 +361,9 @@ func (t *proxyTurn) readOptions(data fields) *proxyFailure {
 	if key == "" {
 		key = t.session
 	}
-	if key != "" && envBool("ROUTING_AFFINITY_ENABLED", true) {
+	if key != "" && config.Bool("ROUTING_AFFINITY_ENABLED", true) {
 		raw, _ := json.Marshal([]string{l.ClientKeyID, l.Alias, l.Protocol, key})
-		t.affinity = hashKey(string(raw))
+		t.affinity = credential.Hash(string(raw))
 	}
 	return nil
 }

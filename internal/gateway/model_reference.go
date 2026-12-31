@@ -13,6 +13,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
+	"github.com/EJCrystal/PrismLLM-Go/internal/store"
 )
 
 type referencePrice struct{ provider, input, output, cached string }
@@ -87,7 +90,7 @@ func modelAliases(id string) []string {
 		stripped = model
 	}
 	stem := referenceSuffix.ReplaceAllString(stripped, "")
-	return distinctValues([]string{lower, stripped, strings.ReplaceAll(stripped, "-", "."), strings.ReplaceAll(stripped, ".", "-"), stem, strings.ReplaceAll(stem, ".", "-"), strings.ReplaceAll(stem, "-", ".")})
+	return httpapi.Distinct([]string{lower, stripped, strings.ReplaceAll(stripped, "-", "."), strings.ReplaceAll(stripped, ".", "-"), stem, strings.ReplaceAll(stem, ".", "-"), strings.ReplaceAll(stem, "-", ".")})
 }
 
 type catalogIndex map[string][]catalogModel
@@ -167,7 +170,7 @@ func (s *Server) fetchCatalog(parent context.Context) (catalogIndex, error) {
 			entry := catalogModel{ID: id, Provider: name, ProviderID: pid, CanonicalID: canonical, DeveloperID: developerID,
 				Developer: preferText(body.Providers[developerID].Name, developerID),
 				price:     referencePrice{name, price(model.Cost["input"]), price(model.Cost["output"]), price(model.Cost["cache_read"])}}
-			for _, alias := range distinctValues(append(modelAliases(id), modelAliases(canonical)...)) {
+			for _, alias := range httpapi.Distinct(append(modelAliases(id), modelAliases(canonical)...)) {
 				result[alias] = append(result[alias], entry)
 			}
 		}
@@ -181,12 +184,12 @@ func (s *Server) fetchCatalog(parent context.Context) (catalogIndex, error) {
 func (s *Server) priceReference(w http.ResponseWriter, r *http.Request) {
 	model := strings.TrimSpace(r.URL.Query().Get("model"))
 	if model == "" {
-		fail(w, 400, "invalid_model", "缺少模型名称")
+		httpapi.Fail(w, 400, "invalid_model", "缺少模型名称")
 		return
 	}
 	respond := func(matched, source string, price referencePrice) {
-		writeJSON(w, 200, fields{"model": model, "matchedModel": matched, "currency": "USD", "provider": price.provider, "source": source,
-			"inputPricePerMillion": price.input, "outputPricePerMillion": price.output, "cachedInputPricePerMillion": logValue(price.cached)})
+		httpapi.JSON(w, 200, fields{"model": model, "matchedModel": matched, "currency": "USD", "provider": price.provider, "source": source,
+			"inputPricePerMillion": price.input, "outputPricePerMillion": price.output, "cachedInputPricePerMillion": store.Nullable(price.cached)})
 	}
 	aliases := modelAliases(model)
 	for _, alias := range aliases {
@@ -204,23 +207,23 @@ func (s *Server) priceReference(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	fail(w, 404, "reference_price_not_found", "未在参考价库中找到该模型的单价，可直接手动输入")
+	httpapi.Fail(w, 404, "reference_price_not_found", "未在参考价库中找到该模型的单价，可直接手动输入")
 }
 
 func (s *Server) modelSuggestions(w http.ResponseWriter, r *http.Request) {
 	var req struct{ Models []string }
-	if !decode(w, r, &req) {
+	if !httpapi.Decode(w, r, &req) {
 		return
 	}
-	models := slices.DeleteFunc(distinctValues(req.Models), func(id string) bool { return id == "" })
+	models := slices.DeleteFunc(httpapi.Distinct(req.Models), func(id string) bool { return id == "" })
 	if len(models) > 500 {
-		fail(w, 400, "too_many_models", "一次最多匹配 500 个模型")
+		httpapi.Fail(w, 400, "too_many_models", "一次最多匹配 500 个模型")
 		return
 	}
 	index := s.referenceCatalog(r.Context())
 	data := []fields{}
 	if index == nil {
-		writeJSON(w, 200, fields{"loaded": false, "error": "暂时无法读取 models.dev 参考库", "data": data})
+		httpapi.JSON(w, 200, fields{"loaded": false, "error": "暂时无法读取 models.dev 参考库", "data": data})
 		return
 	}
 	for _, id := range models {
@@ -249,5 +252,5 @@ func (s *Server) modelSuggestions(w http.ResponseWriter, r *http.Request) {
 		})
 		data = append(data, fields{"model": id, "candidates": matches})
 	}
-	writeJSON(w, 200, fields{"loaded": true, "error": nil, "data": data})
+	httpapi.JSON(w, 200, fields{"loaded": true, "error": nil, "data": data})
 }

@@ -9,7 +9,10 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/EJCrystal/PrismLLM-Go/internal/config"
 	"github.com/EJCrystal/PrismLLM-Go/internal/protocol"
+	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
+	"github.com/EJCrystal/PrismLLM-Go/internal/routing"
 )
 
 func retrySeconds(h http.Header) int {
@@ -23,19 +26,19 @@ func retrySeconds(h http.Header) int {
 	return 0
 }
 
-func (t *proxyTurn) forward(ctx context.Context, req *http.Request, c candidate, a *logAttempt) *proxyFailure {
-	client, err := t.server.upstreamClient(ctx, c.key.EgressProxyID)
+func (t *proxyTurn) forward(ctx context.Context, req *http.Request, c routing.Candidate, a *requestlog.Attempt) *proxyFailure {
+	client, err := t.server.upstreamClient(ctx, c.Key.EgressProxyID)
 	if err != nil {
 		return &proxyFailure{status: 502, code: "upstream_unreachable", message: "无法连接出口代理", retry: true}
 	}
-	if c.key.EgressProxyID != "" {
+	if c.Key.EgressProxyID != "" {
 		defer client.CloseIdleConnections()
 	}
 	attempt, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var timer *time.Timer
 	if t.log.Stream {
-		timer = time.AfterFunc(milliseconds("FIRST_TOKEN_TIMEOUT_MS", 120000), cancel)
+		timer = time.AfterFunc(config.Milliseconds("FIRST_TOKEN_TIMEOUT_MS", 120000), cancel)
 		defer timer.Stop()
 	}
 	resp, err := client.Do(req.WithContext(attempt))
@@ -74,16 +77,16 @@ func (t *proxyTurn) forward(ctx context.Context, req *http.Request, c candidate,
 		return t.reportUpstream(502, raw, 0)
 	}
 	l := &t.log
-	data, usage, err := protocol.ForChannel(c.channel.ID).Response(c.target, l.Protocol, l.Alias, raw)
+	data, usage, err := protocol.ForChannel(c.Channel.ID).Response(c.Target, l.Protocol, l.Alias, raw)
 	if err != nil {
 		return &proxyFailure{status: 502, code: "protocol_conversion_failed", message: "无法转换上游响应", retry: true}
 	}
 	l.Usage = usage
 	l.UsageKnown = usage != (protocol.Usage{}) || len(info.Usage) > 0 || len(info.UsageMetadata) > 0
-	if c.channel.RequestPassthrough && c.target == protocol.Responses {
+	if c.Channel.RequestPassthrough && c.Target == protocol.Responses {
 		passResponseHeaders(t.w.Header(), resp.Header)
 	}
-	return t.writeResponse(t.mask.restoreJSON(data), resp.StatusCode, false)
+	return t.writeResponse(t.mask.RestoreJSON(data), resp.StatusCode, false)
 }
 
 // Reset the inactivity deadline on actual upstream bytes, including comments
@@ -101,19 +104,19 @@ func (r timedReader) Read(p []byte) (int, error) {
 	}
 	return n, err
 }
-func (t *proxyTurn) streamResponse(ctx, attempt context.Context, c candidate, resp *http.Response, timer *time.Timer) *proxyFailure {
+func (t *proxyTurn) streamResponse(ctx, attempt context.Context, c routing.Candidate, resp *http.Response, timer *time.Timer) *proxyFailure {
 	l := &t.log
-	src := timedReader{resp.Body, timer, milliseconds("IDLE_TIMEOUT_MS", 60000)}
+	src := timedReader{resp.Body, timer, config.Milliseconds("IDLE_TIMEOUT_MS", 60000)}
 	var disconnected *proxyFailure
 	emit := func(chunk []byte) error {
 		if l.FirstTokenMs == 0 && len(chunk) > 0 {
-			l.FirstTokenMs = max(1, nowMS()-l.CreatedAt)
+			l.FirstTokenMs = max(1, time.Now().UnixMilli()-l.CreatedAt)
 		}
-		chunk = t.mask.restoreSSE(chunk)
+		chunk = t.mask.RestoreSSE(chunk)
 		if len(chunk) == 0 {
 			return nil
 		}
-		if !t.committed && c.channel.RequestPassthrough && c.target == protocol.Responses {
+		if !t.committed && c.Channel.RequestPassthrough && c.Target == protocol.Responses {
 			passResponseHeaders(t.w.Header(), resp.Header)
 		}
 		disconnected = t.writeResponse(chunk, resp.StatusCode, true)
@@ -122,7 +125,7 @@ func (t *proxyTurn) streamResponse(ctx, attempt context.Context, c candidate, re
 		}
 		return nil
 	}
-	usage, err := protocol.ForChannel(c.channel.ID).Stream(attempt, c.target, l.Protocol, l.Alias, src, emit)
+	usage, err := protocol.ForChannel(c.Channel.ID).Stream(attempt, c.Target, l.Protocol, l.Alias, src, emit)
 	if disconnected == nil {
 		_ = emit(nil)
 	}
@@ -142,7 +145,7 @@ func (t *proxyTurn) streamResponse(ctx, attempt context.Context, c candidate, re
 	var sse *protocol.StreamError
 	if errors.As(err, &sse) {
 		l.UpstreamErrorCode = sse.Code
-		return &proxyFailure{status: 502, code: sse.Code, message: scrubLogError(sse.Message), retry: !t.committed}
+		return &proxyFailure{status: 502, code: sse.Code, message: requestlog.ScrubError(sse.Message), retry: !t.committed}
 	}
 	if !t.committed {
 		return &proxyFailure{status: 502, code: "upstream_empty_stream", message: "上游未返回有效数据", retry: true}

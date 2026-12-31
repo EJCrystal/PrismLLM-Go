@@ -1,0 +1,40 @@
+// Package routing builds model routes, schedules upstream credentials and tracks live traffic.
+package routing
+
+import (
+	"database/sql"
+	"sync"
+	"sync/atomic"
+
+	"github.com/EJCrystal/PrismLLM-Go/internal/store"
+)
+
+type fields = map[string]any
+
+// Router holds the gateway instance's admission counters, scheduling data and live traces.
+type Router struct {
+	db       *sql.DB
+	instance string
+	changes  atomic.Uint64
+
+	mu       sync.Mutex
+	rates    map[string]*rateState
+	samples  map[string]*sample
+	history  map[string]historySample
+	bindings map[string]affinityBinding
+	traces   []fields
+	seq      uint64
+}
+
+func New(db *sql.DB) *Router {
+	return &Router{
+		db:       db,
+		instance: store.NewID(),
+		rates:    make(map[string]*rateState),
+		samples:  make(map[string]*sample),
+		bindings: make(map[string]affinityBinding),
+	}
+}
+
+// Changes lets admin subscribers detect activity since their last snapshot.
+func (rt *Router) Changes() uint64 { return rt.changes.Load() }

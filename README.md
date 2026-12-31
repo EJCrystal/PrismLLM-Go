@@ -44,6 +44,19 @@ go build -o prismllm ./cmd/prismllm
 
 从项目根目录启动时，管理台默认读取 `web/dist`。可通过 `STATIC_DIR` 指定其他路径。前端开发服务器使用 `npm run dev --prefix web`，默认将管理 API 代理到本机 8080 端口。
 
+## 项目结构
+
+| 目录 | 职责 |
+| --- | --- |
+| `cmd/prismllm` | Go 进程入口 |
+| `internal/gateway` | HTTP 服务组装、渠道管理和模型发现、请求转发、流式响应与 WebSocket |
+| `internal/admin`、`internal/client`、`internal/channel` | 管理员会话与审计、调用方密钥与授权、渠道与模型数据 |
+| `internal/routing`、`internal/keypolicy` | 模型路由、调度和限流，上游密钥的停用与探测 |
+| `internal/protocol`、`internal/upstream`、`internal/websearch` | 协议转换、上游请求配置、联网搜索 |
+| `internal/usage`、`internal/requestlog`、`internal/health` | 用量配额与结算、价格与日志、健康报告 |
+| `internal/redaction`、`internal/detection`、`internal/notification` | 内容脱敏、模型检测、通知投递 |
+| `internal/store`、`web` | PostgreSQL 连接与迁移、Vue 管理台 |
+
 ## 接口与行为
 
 | 路径 | 用途 |
@@ -74,4 +87,4 @@ npm test --prefix web
 
 ## 许可
 
-项目使用 [Apache License 2.0](LICENSE)。模型指纹检测器及其参考数据保留[原 MIT 许可](internal/gateway/fingerprint/LICENSE)。
+项目使用 [Apache License 2.0](LICENSE)。模型指纹检测器及其参考数据保留[原 MIT 许可](internal/detection/fingerprint/LICENSE)。

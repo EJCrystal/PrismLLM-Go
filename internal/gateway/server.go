@@ -2,16 +2,9 @@
 package gateway
 
 import (
-	"bufio"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,151 +15,69 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/EJCrystal/PrismLLM-Go/internal/admin"
+	"github.com/EJCrystal/PrismLLM-Go/internal/client"
+	"github.com/EJCrystal/PrismLLM-Go/internal/config"
+	"github.com/EJCrystal/PrismLLM-Go/internal/credential"
+	"github.com/EJCrystal/PrismLLM-Go/internal/detection"
+	"github.com/EJCrystal/PrismLLM-Go/internal/health"
+	"github.com/EJCrystal/PrismLLM-Go/internal/keypolicy"
+	"github.com/EJCrystal/PrismLLM-Go/internal/notification"
+	"github.com/EJCrystal/PrismLLM-Go/internal/redaction"
+	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
+	"github.com/EJCrystal/PrismLLM-Go/internal/routing"
 	"github.com/EJCrystal/PrismLLM-Go/internal/store"
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/EJCrystal/PrismLLM-Go/internal/upstream"
+	"github.com/EJCrystal/PrismLLM-Go/internal/usage"
+	"github.com/EJCrystal/PrismLLM-Go/internal/websearch"
 )
 
+type fields = map[string]any
+
 type Server struct {
-	db                                  *sql.DB
-	aead                                cipher.AEAD
-	masterKey                           []byte
-	detectionStartedAt                  int64
-	headerRefresh                       atomic.Bool
-	notifications                       notificationQueue
-	maintenance                         usageMaintenance
-	trusted                             []netip.Prefix
-	transport                           *http.Transport
-	channelQuotas                       channelQuotaCache
-	syncingModels                       sync.Map
-	dropped                             atomic.Uint64
-	sessionsMu                          sync.Mutex
-	routing                             routerState
-	redactions                          comparisonStore
-	stopping                            atomic.Bool
-	requests, failures, providers, logs atomic.Uint64
-	ctx                                 context.Context
-}
+	db                 *sql.DB
+	ctx                context.Context
+	trusted            []netip.Prefix
+	transport          *http.Transport
+	channelQuotas      channelQuotaCache
+	syncingModels      sync.Map
+	stopping           atomic.Bool
+	requests, failures atomic.Uint64
 
-func env(name, fallback string) string {
-	if v := os.Getenv(name); v != "" {
-		return v
-	}
-	return fallback
-}
-func envInt(name string, fallback int) int {
-	v, err := strconv.Atoi(os.Getenv(name))
-	if err != nil || v < 0 {
-		return fallback
-	}
-	return v
-}
-func milliseconds(name string, fallback int) time.Duration {
-	return time.Duration(envInt(name, fallback)) * time.Millisecond
-}
-func envBool(name string, fallback bool) bool {
-	v, err := strconv.ParseBool(os.Getenv(name))
-	if err != nil {
-		return fallback
-	}
-	return v
-}
-func nowMS() int64 { return time.Now().UnixMilli() }
-func newID() string {
-	var b [16]byte
-	rand.Read(b[:])
-	b[6] = b[6]&15 | 64
-	b[8] = b[8]&63 | 128
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
-}
-func hashKey(value string) string { h := sha256.Sum256([]byte(value)); return hex.EncodeToString(h[:]) }
-func (s *Server) seal(plain, aad string) (string, string, error) {
-	nonce := make([]byte, s.aead.NonceSize())
-	rand.Read(nonce)
-	data := s.aead.Seal(nil, nonce, []byte(plain), []byte(aad))
-	return base64.StdEncoding.EncodeToString(data), base64.StdEncoding.EncodeToString(nonce), nil
-}
-func (s *Server) open(encoded, nonce, aad string) (string, error) {
-	n, err := base64.StdEncoding.DecodeString(nonce)
-	if err != nil || len(n) != s.aead.NonceSize() {
-		return "", errors.New("invalid credential nonce")
-	}
-	data, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		return "", err
-	}
-	plain, err := s.aead.Open(nil, n, data, []byte(aad))
-	return string(plain), err
-}
-func (s *Server) encrypt(plain string) (string, error) {
-	data, n, err := s.seal(plain, "")
-	return n + ":" + data, err
-}
-func (s *Server) decrypt(value string) (string, error) {
-	nonce, data, _ := strings.Cut(value, ":")
-	return s.open(data, nonce, "")
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	if status != 204 {
-		_ = json.NewEncoder(w).Encode(v)
-	}
-}
-func fail(w http.ResponseWriter, status int, code, message string) {
-	w.Header().Set("X-Prism-Error-Code", code)
-	writeJSON(w, status, map[string]any{"error": map[string]string{"message": message, "code": code}})
-}
-func dbError(w http.ResponseWriter, err error) {
-	var postgres *pgconn.PgError
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		fail(w, 404, "not_found", "记录不存在")
-	case errors.As(err, &postgres) && (postgres.Code == "23505" || postgres.Code == "23503"):
-		fail(w, 409, "conflict", "配置冲突，请刷新后重试")
-	default:
-		if postgres != nil {
-			log.Printf("database error: SQLSTATE %s, table %s", postgres.Code, postgres.TableName)
-		} else {
-			log.Printf("operation failed: %T", err)
-		}
-		fail(w, 503, "storage_unavailable", "存储操作失败")
-	}
-}
-func decode(w http.ResponseWriter, r *http.Request, v any) bool {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20))
-	if dec.Decode(v) != nil || dec.Decode(new(any)) != io.EOF {
-		fail(w, 400, "invalid_json", "请求体必须为有效 JSON")
-		return false
-	}
-	return true
+	vault         *credential.Vault
+	admin         *admin.Service
+	clients       *client.Service
+	routing       *routing.Router
+	logs          *requestlog.Service
+	health        *health.Service
+	redaction     *redaction.Service
+	usage         *usage.Service
+	notifications *notification.Service
+	detection     *detection.Service
+	keyPolicy     *keypolicy.Service
+	upstream      *upstream.Service
+	webSearch     *websearch.Service
 }
 
 func New(db *sql.DB, key []byte) (*Server, error) {
-	if len(key) != 32 {
-		return nil, errors.New("GATEWAY_MASTER_KEY must be a base64 encoded 32-byte key")
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
+	return newServer(context.Background(), db, key)
+}
+
+func newServer(ctx context.Context, db *sql.DB, key []byte) (*Server, error) {
+	vault, err := credential.New(key)
 	if err != nil {
 		return nil, err
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = (&net.Dialer{Timeout: milliseconds("CONNECT_TIMEOUT_MS", 30000), KeepAlive: 30 * time.Second}).DialContext
+	transport.DialContext = (&net.Dialer{Timeout: config.Milliseconds("CONNECT_TIMEOUT_MS", 30000), KeepAlive: 30 * time.Second}).DialContext
 	transport.MaxIdleConnsPerHost = 64
 	transport.Proxy = nil
-	s := &Server{db: db, aead: aead, masterKey: slices.Clone(key), transport: transport, ctx: context.Background()}
-	s.routing.instance = newID()
-	s.detectionStartedAt = nowMS()
+	s := &Server{db: db, ctx: ctx, transport: transport, vault: vault}
 	for _, v := range strings.Split(os.Getenv("TRUSTED_PROXY_CIDRS"), ",") {
 		v = strings.TrimSpace(v)
 		if v == "" {
@@ -182,6 +93,22 @@ func New(db *sql.DB, key []byte) (*Server, error) {
 		}
 		s.trusted = append(s.trusted, prefix)
 	}
+	s.routing = routing.New(db)
+	s.admin = admin.New(ctx, db, s.sourceIP, s.routing)
+	s.clients = client.New(db, s.routing)
+	s.logs = requestlog.New(ctx, db)
+	s.health = health.New(db, s.logs)
+	s.redaction = redaction.New(db, key, s.logs)
+	s.usage = usage.New(db, vault, s.logs, s.admin.LogsChanged)
+	s.notifications = notification.New(db, vault, s.health.Recent)
+	s.keyPolicy = keypolicy.New(db)
+	s.upstream = upstream.New(db, transport)
+	s.webSearch = websearch.New(db, vault)
+	judgeClient, err := s.upstreamClient(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	s.detection = detection.New(ctx, db, s.checkModel, judgeClient)
 	return s, nil
 }
 
@@ -220,17 +147,25 @@ func envHeader(r *http.Request, keys ...string) string {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	admin := http.NewServeMux()
-	s.registerAccount(admin)
-	s.registerChannels(admin)
-	s.registerUsage(admin)
-	s.registerRouting(admin)
-	s.registerSettings(admin)
-	s.registerRedaction(admin)
-	s.registerNotifications(admin)
-	s.registerDetection(admin)
-	mux.Handle("/admin/api/", s.adminAuth(admin))
-	dir := env("STATIC_DIR", "web/dist")
+	adminMux := http.NewServeMux()
+	s.admin.Register(adminMux)
+	s.registerChannels(adminMux)
+	s.clients.Register(adminMux)
+	s.routing.Register(adminMux)
+	s.logs.Register(adminMux, s.redaction.HasComparison)
+	s.health.Register(adminMux)
+	s.redaction.Register(adminMux)
+	s.notifications.Register(adminMux)
+	s.detection.Register(adminMux)
+	s.keyPolicy.Register(adminMux)
+	s.upstream.Register(adminMux)
+	s.webSearch.Register(adminMux)
+	adminMux.HandleFunc("GET /admin/api/model-prices/reference", s.priceReference)
+	adminMux.HandleFunc("POST /admin/api/model-suggestions", s.modelSuggestions)
+	adminMux.HandleFunc("GET /admin/api/upstream-model-sync-settings", s.syncSettings)
+	adminMux.HandleFunc("PUT /admin/api/upstream-model-sync-settings", s.syncSettings)
+	mux.Handle("/admin/api/", s.admin.Auth(adminMux))
+	dir := config.String("STATIC_DIR", "web/dist")
 	mux.HandleFunc("/admin/", func(w http.ResponseWriter, r *http.Request) {
 		relative := strings.TrimPrefix(r.URL.Path, "/admin/")
 		if relative == "" || filepath.Ext(relative) == "" {
@@ -258,7 +193,7 @@ func (s *Server) Handler() http.Handler {
 	origins := strings.Split(os.Getenv("CORS_ORIGINS"), ",")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Request-Id", newID())
+		w.Header().Set("X-Request-Id", store.NewID())
 		if origin := r.Header.Get("Origin"); origin != "" && slices.ContainsFunc(origins, func(o string) bool { return strings.TrimSpace(o) == origin }) {
 			h := w.Header()
 			h.Set("Access-Control-Allow-Origin", origin)
@@ -276,73 +211,50 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
-func loadDotEnv() error {
-	f, err := os.Open(".env")
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	ready := 0
+	if !s.stopping.Load() && s.db.PingContext(r.Context()) == nil {
+		ready = 1
 	}
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, "#") {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(strings.TrimPrefix(k, "export "))
-		v = strings.TrimSpace(v)
-		if _, set := os.LookupEnv(k); set {
-			continue
-		}
-		if len(v) >= 2 && (v[0] == '\'' || v[0] == '"') && v[0] == v[len(v)-1] {
-			v = v[1 : len(v)-1]
-		}
-		if err := os.Setenv(k, v); err != nil {
-			return err
-		}
-	}
-	return scanner.Err()
+	fmt.Fprintf(w, "prism_gateway_database_ready %d\nprism_gateway_requests_total %d\nprism_gateway_failures_total %d\nprism_gateway_dropped_logs_total %d\n", ready, s.requests.Load(), s.failures.Load(), s.usage.Dropped())
 }
 
 func Run(ctx context.Context) error {
-	if err := loadDotEnv(); err != nil {
+	if err := config.LoadDotEnv(); err != nil {
 		return err
 	}
 	key, err := base64.StdEncoding.DecodeString(os.Getenv("GATEWAY_MASTER_KEY"))
 	if err != nil || len(key) != 32 {
 		return errors.New("GATEWAY_MASTER_KEY requires 32 bytes encoded as base64")
 	}
-	db, err := store.Open(ctx, env("DATABASE_URL", "postgresql://localhost:5432/llm_gateway"), env("DATABASE_USER", "llm_gateway"), env("DATABASE_PASSWORD", "llm_gateway"))
+	db, err := store.Open(ctx, config.String("DATABASE_URL", "postgresql://localhost:5432/llm_gateway"), config.String("DATABASE_USER", "llm_gateway"), config.String("DATABASE_PASSWORD", "llm_gateway"))
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	s, err := New(db, key)
+	s, err := newServer(ctx, db, key)
 	if err != nil {
 		return err
 	}
-	s.ctx = ctx
-	if err = s.bootstrap(ctx); err != nil {
+	if err = s.admin.Bootstrap(ctx); err != nil {
 		return err
 	}
-	server := &http.Server{Addr: ":" + env("PORT", "8080"), Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
+	server := &http.Server{Addr: ":" + config.String("PORT", "8080"), Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	listener, err := net.Listen("tcp", server.Addr)
 	if err != nil {
 		return err
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
-	go s.runUsage(ctx)
-	go s.runHistory(ctx)
+	go s.usage.Run(ctx)
+	go s.logs.ScheduleCleanup(ctx)
+	go s.health.IndexHistorical(ctx)
+	go s.routing.RunHistory(ctx)
 	go s.runModelSync(ctx)
-	go s.runHeaderRefresh(ctx)
-	go s.runNotifications(ctx)
+	go s.detection.Resume(ctx)
+	go s.upstream.RunHeaderRefresh(ctx)
+	go s.notifications.Run(ctx)
 	log.Printf("PrismLLM-Go listening on %s", listener.Addr())
 	select {
 	case err = <-done:
@@ -350,7 +262,7 @@ func Run(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 	s.stopping.Store(true)
-	drain, cancel := context.WithTimeout(context.Background(), milliseconds("DRAIN_TIMEOUT_MS", 30000))
+	drain, cancel := context.WithTimeout(context.Background(), config.Milliseconds("DRAIN_TIMEOUT_MS", 30000))
 	defer cancel()
 	if err = server.Shutdown(drain); err != nil {
 		server.Close()

@@ -5,25 +5,28 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"log"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/EJCrystal/PrismLLM-Go/internal/protocol"
+	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
+	"github.com/EJCrystal/PrismLLM-Go/internal/routing"
+	"github.com/EJCrystal/PrismLLM-Go/internal/usage"
+	"github.com/EJCrystal/PrismLLM-Go/internal/websearch"
 )
 
 type searchPlan struct {
-	searchConfig
+	websearch.Config
 	request []byte
 	name    string
 	domains []string
 }
 
-func (t *proxyTurn) planSearch(ctx context.Context, pool []candidate) error {
-	eligible := func(c candidate) bool {
-		return !c.channel.RequestPassthrough && slices.Contains(c.protocols, protocol.Chat)
+func (t *proxyTurn) planSearch(ctx context.Context, pool []routing.Candidate) error {
+	eligible := func(c routing.Candidate) bool {
+		return !c.Channel.RequestPassthrough && slices.Contains(c.Protocols, protocol.Chat)
 	}
 	if !slices.ContainsFunc(pool, eligible) {
 		return nil
@@ -32,14 +35,14 @@ func (t *proxyTurn) planSearch(ctx context.Context, pool []candidate) error {
 	if err != nil || request == nil {
 		return err
 	}
-	cfg, err := t.server.webSearchConfig(ctx)
-	if err != nil || !cfg.Enabled || cfg.unreadable {
+	cfg, err := t.server.webSearch.Config(ctx)
+	if err != nil || !cfg.Available() {
 		return err
 	}
 	t.search = &searchPlan{cfg, request, name, domains}
 	for i, c := range pool {
 		if eligible(c) {
-			pool[i].target = protocol.Chat
+			pool[i].Target = protocol.Chat
 		}
 	}
 	return nil
@@ -91,22 +94,16 @@ func (t *proxyTurn) settleSearchRound(ctx context.Context, u protocol.Usage, kno
 	if t.upstreamLease.KeyID == "" {
 		return nil
 	}
-	round := requestLog{Usage: u, UsageKnown: known, StatusCode: http.StatusOK}
+	round := requestlog.Entry{Usage: u, UsageKnown: known, StatusCode: http.StatusOK}
 	if t.log.Price != nil {
-		round.Cost = t.log.Price.charge(round)
+		round.Cost = t.log.Price.Charge(round)
 	}
-	event := usageEvent{ID: newID(), Log: round, Upstream: t.upstreamLease, QuotaOnly: true}
-	t.upstreamLease = quotaLease{}
-	if err := t.server.writeEvent(event); err != nil {
-		log.Printf("search quota journal unavailable: %v", err)
-	}
-	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	_, err, _ := t.server.persistUsage(finish, event)
-	return err
+	lease := t.upstreamLease
+	t.upstreamLease = usage.Lease{}
+	return t.server.usage.SettleRound(ctx, round, lease)
 }
 
-func (t *proxyTurn) callSearchModel(ctx context.Context, client *http.Client, req *http.Request, a *logAttempt) (chatChoice, *proxyFailure) {
+func (t *proxyTurn) callSearchModel(ctx context.Context, client *http.Client, req *http.Request, a *requestlog.Attempt) (chatChoice, *proxyFailure) {
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -148,12 +145,12 @@ func (t *proxyTurn) callSearchModel(ctx context.Context, client *http.Client, re
 	return data.Choices[0], nil
 }
 
-func (t *proxyTurn) runSearch(ctx context.Context, req *http.Request, c candidate, a *logAttempt) (result *proxyFailure) {
-	client, err := t.server.upstreamClient(ctx, c.key.EgressProxyID)
+func (t *proxyTurn) runSearch(ctx context.Context, req *http.Request, c routing.Candidate, a *requestlog.Attempt) (result *proxyFailure) {
+	client, err := t.server.upstreamClient(ctx, c.Key.EgressProxyID)
 	if err != nil {
 		return &proxyFailure{status: 502, code: "upstream_unreachable", message: "无法连接出口代理", retry: true}
 	}
-	if c.key.EgressProxyID != "" {
+	if c.Key.EgressProxyID != "" {
 		defer client.CloseIdleConnections()
 	}
 	body, err := req.GetBody()
@@ -199,7 +196,7 @@ func (t *proxyTurn) runSearch(ctx context.Context, req *http.Request, c candidat
 	}
 }
 
-func (t *proxyTurn) nextSearchRequest(ctx context.Context, previous *http.Request, chat fields, c candidate) (*http.Request, *proxyFailure) {
+func (t *proxyTurn) nextSearchRequest(ctx context.Context, previous *http.Request, chat fields, c routing.Candidate) (*http.Request, *proxyFailure) {
 	raw, err := json.Marshal(chat)
 	if err != nil || len(raw) > bodyLimit() {
 		return nil, failure(413, "request_too_large", "多轮搜索请求超过大小限制")
@@ -209,7 +206,7 @@ func (t *proxyTurn) nextSearchRequest(ctx context.Context, previous *http.Reques
 		return nil, failure(502, "upstream_configuration_failed", "上游地址无效")
 	}
 	req.Header = previous.Header.Clone()
-	lease, err := t.server.reserveDaily(ctx, c.key.ID, true)
+	lease, err := t.server.usage.Reserve(ctx, c.Key.ID, true)
 	if err != nil {
 		return nil, storageFailure(err)
 	}
@@ -217,7 +214,7 @@ func (t *proxyTurn) nextSearchRequest(ctx context.Context, previous *http.Reques
 		return nil, &proxyFailure{status: 429, code: "upstream_key_rate_limit_exceeded", message: "上游密钥今日额度已用尽", retryAfter: max(1, int(time.Until(lease.ResetAt).Seconds()))}
 	}
 	t.upstreamLease = lease
-	t.server.providers.Add(1)
+	t.server.admin.ProvidersChanged()
 	return req, nil
 }
 
@@ -268,7 +265,7 @@ func (p *searchPlan) appendResults(ctx context.Context, chat fields, text string
 		case i < 5:
 			var args struct{ Query string }
 			_ = json.Unmarshal([]byte(call.Function.Arguments), &args)
-			result, urls, err := p.search(ctx, args.Query, p.domains)
+			result, urls, err := p.Search(ctx, args.Query, p.domains)
 			if ctx.Err() != nil {
 				return out.turn.interruption(ctx)
 			}

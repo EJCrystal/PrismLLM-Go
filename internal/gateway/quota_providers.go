@@ -13,6 +13,9 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/EJCrystal/PrismLLM-Go/internal/channel"
+	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
 )
 
 func quotaFailure(status, message string) fields { return fields{"status": status, "message": message} }
@@ -37,7 +40,7 @@ func quotaEndpoint(base string, config fields) (string, bool) {
 		site = strings.TrimSuffix(strings.TrimSuffix(strings.TrimRight(base, "/"), "/v1"), "/v1beta")
 	}
 	dest, err := url.Parse(site)
-	if err != nil || !validBaseURL(site) || dest.Scheme != "https" && dest.Hostname() != "127.0.0.1" ||
+	if err != nil || !channel.ValidBaseURL(site) || dest.Scheme != "https" && dest.Hostname() != "127.0.0.1" ||
 		dest.Scheme != origin.Scheme || !strings.EqualFold(dest.Hostname(), origin.Hostname()) || quotaPort(origin) != quotaPort(dest) {
 		return "", false
 	}
@@ -46,7 +49,7 @@ func quotaEndpoint(base string, config fields) (string, bool) {
 
 func quotaNumber(v any) *big.Rat {
 	raw := fmt.Sprint(v)
-	if len(raw) > 80 || !priceNumber.MatchString(strings.TrimPrefix(raw, "-")) {
+	if len(raw) > 80 || !requestlog.ValidPriceNumber(strings.TrimPrefix(raw, "-")) {
 		return nil
 	}
 	n, ok := new(big.Rat).SetString(raw)
@@ -59,7 +62,7 @@ func quotaDecimal(n *big.Rat, digits int) string {
 	return strings.TrimRight(strings.TrimRight(n.FloatString(digits), "0"), ".")
 }
 
-func queryQuota(ctx context.Context, c Channel, secret string) fields {
+func queryQuota(ctx context.Context, c channel.Channel, secret string) fields {
 	config := c.Quota.Config
 	base, ok := quotaEndpoint(c.BaseURL, config)
 	if !ok {
@@ -126,7 +129,7 @@ func queryQuota(ctx context.Context, c Channel, secret string) fields {
 			}
 			return r
 		}, str)
-		return logClip(str, limit)
+		return requestlog.Clip(str, limit)
 	}
 	if c.Quota.ProviderID == "sub2api" {
 		body, problem := get("/v1/usage", "")

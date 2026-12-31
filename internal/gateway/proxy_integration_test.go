@@ -2,63 +2,22 @@ package gateway
 
 import (
 	"bytes"
-	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
-	"net/url"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/EJCrystal/PrismLLM-Go/internal/store"
+	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
+	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
+	"github.com/EJCrystal/PrismLLM-Go/internal/testdb"
 	"github.com/gorilla/websocket"
 )
-
-// Exercise the original migrations twice and isolate each run in a fresh schema.
-func gatewayDatabase(t *testing.T) *sql.DB {
-	t.Helper()
-	dsn := os.Getenv("PRISM_TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("set PRISM_TEST_DATABASE_URL to a PostgreSQL test database")
-	}
-	address, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	admin, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { admin.Close() })
-	schema := "prism_test_" + strings.ReplaceAll(newID(), "-", "")
-	if _, err = admin.Exec("create schema " + schema); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := admin.Exec("drop schema " + schema + " cascade"); err != nil {
-			t.Error(err)
-		}
-	})
-	query := address.Query()
-	query.Set("search_path", schema)
-	address.RawQuery = query.Encode()
-	db, err := store.Open(context.Background(), address.String(), "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	if err = store.Migrate(context.Background(), db); err != nil {
-		t.Fatal(err)
-	}
-	return db
-}
 
 type gatewayTest struct {
 	*testing.T
@@ -97,7 +56,7 @@ func (g *gatewayTest) call(method, path string, input any, status int) []byte {
 		g.Fatal(err)
 	}
 	if res.StatusCode != status {
-		g.Fatalf("%s %s returned %d, want %d (%s)", method, path, res.StatusCode, status, logClip(string(body), 300))
+		g.Fatalf("%s %s returned %d, want %d (%s)", method, path, res.StatusCode, status, requestlog.Clip(string(body), 300))
 	}
 	return body
 }
@@ -110,18 +69,19 @@ func (g *gatewayTest) create(path string, body fields) fields {
 	return record
 }
 func TestGatewayRoundTrip(t *testing.T) {
-	db := gatewayDatabase(t)
+	db := testdb.Open(t)
 	t.Setenv("DURABLE_WRITE_DIRECTORY", t.TempDir())
 	t.Setenv("COOKIE_SECURE", "false")
 	t.Setenv("ADMIN_USERNAME", "admin")
 	t.Setenv("MAX_ATTEMPTS", "2")
 	password := rand.Text()
 	t.Setenv("ADMIN_PASSWORD", password)
-	s, err := New(db, make([]byte, 32))
+	s, err := newServer(t.Context(), db, make([]byte, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.bootstrap(t.Context()); err != nil {
+	t.Cleanup(s.transport.CloseIdleConnections)
+	if err = s.admin.Bootstrap(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(s.Handler())
@@ -176,7 +136,7 @@ func TestGatewayRoundTrip(t *testing.T) {
 			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n")
 			return
 		}
-		writeJSON(w, 200, fields{"model": "upstream", "choices": []fields{{"message": fields{"role": "assistant", "content": "Hello"}, "finish_reason": "stop"}}, "usage": fields{"prompt_tokens": 2, "completion_tokens": 1}})
+		httpapi.JSON(w, 200, fields{"model": "upstream", "choices": []fields{{"message": fields{"role": "assistant", "content": "Hello"}, "finish_reason": "stop"}}, "usage": fields{"prompt_tokens": 2, "completion_tokens": 1}})
 	}))
 	defer upstream.Close()
 	var preferred []any

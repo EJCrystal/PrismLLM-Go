@@ -13,6 +13,10 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/EJCrystal/PrismLLM-Go/internal/channel"
+	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
+	"github.com/EJCrystal/PrismLLM-Go/internal/store"
 )
 
 type egressRequest struct {
@@ -23,17 +27,13 @@ type egressRequest struct {
 }
 
 type egressProxy struct {
-	ID                             string          `json:"id"`
-	Name                           string          `json:"name"`
-	URL                            string          `json:"url"`
-	Username                       *string         `json:"username"`
-	PasswordSet                    bool            `json:"passwordSet"`
-	Revision                       int64           `json:"revision"`
-	Bindings                       json.RawMessage `json:"bindings"`
+	channel.EgressProxy
 	ciphertext, nonce, aad, origin string
 }
 
-func invalidProxy(message string) error { return channelIssue{400, "invalid_channel_proxy", message} }
+func invalidProxy(message string) error {
+	return channel.Issue{Status: 400, Code: "invalid_channel_proxy", Message: message}
+}
 
 func parseProxyURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
@@ -55,13 +55,13 @@ func parseProxyURL(raw string) (*url.URL, error) {
 
 const egressSelect = `SELECT id,name,url,username,password_ciphertext,password_nonce,password_aad_id,revision,coalesce(origin_channel_id,'') FROM channel_egress_proxies WHERE id=$1`
 
-func scanEgress(row recordScanner) (egressProxy, error) {
+func scanEgress(row store.Scanner) (egressProxy, error) {
 	var p egressProxy
 	err := row.Scan(&p.ID, &p.Name, &p.URL, &p.Username, &p.ciphertext, &p.nonce, &p.aad, &p.Revision, &p.origin)
 	p.Bindings = json.RawMessage("[]")
 	p.PasswordSet = p.ciphertext != ""
 	if errors.Is(err, sql.ErrNoRows) {
-		return p, channelIssue{404, "egress_proxy_not_found", "出口代理不存在"}
+		return p, channel.Issue{Status: 404, Code: "egress_proxy_not_found", Message: "出口代理不存在"}
 	}
 	return p, err
 }
@@ -79,7 +79,7 @@ func (s *Server) proxyURL(ctx context.Context, id string) (*url.URL, error) {
 		return nil, err
 	}
 	if p.Username != nil {
-		pass, err := s.open(p.ciphertext, p.nonce, "channel-egress-proxy:"+p.aad)
+		pass, err := s.vault.Open(p.ciphertext, p.nonce, "channel-egress-proxy:"+p.aad)
 		if err != nil {
 			return nil, invalidProxy("出口代理认证凭据无法解密，请重新保存密码")
 		}
@@ -110,21 +110,21 @@ func (s *Server) egressPool(ctx context.Context, bindings bool) ([]egressProxy, 
 
 func (s *Server) listEgress(w http.ResponseWriter, r *http.Request) {
 	result, err := s.egressPool(r.Context(), r.URL.Query().Get("bindings") == "true")
-	if channelWriteError(w, err) {
+	if channel.WriteError(w, err) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, 200, result)
+	httpapi.JSON(w, 200, result)
 }
 
 func (s *Server) saveEgress(w http.ResponseWriter, r *http.Request) {
 	var req egressRequest
-	if !decode(w, r, &req) {
+	if !httpapi.Decode(w, r, &req) {
 		return
 	}
 	ctx := r.Context()
 	tx, err := s.db.BeginTx(ctx, nil)
-	if channelWriteError(w, err) {
+	if channel.WriteError(w, err) {
 		return
 	}
 	defer tx.Rollback()
@@ -132,27 +132,27 @@ func (s *Server) saveEgress(w http.ResponseWriter, r *http.Request) {
 	old := egressProxy{}
 	if id := r.PathValue("id"); id != "" {
 		if req.ID != "" && req.ID != id {
-			fail(w, 400, "invalid_channel_proxy", "出口代理 ID 不一致")
+			httpapi.Fail(w, 400, "invalid_channel_proxy", "出口代理 ID 不一致")
 			return
 		}
 		req.ID = id
 		old, err = scanEgress(tx.QueryRowContext(ctx, egressSelect+" FOR UPDATE", id))
-		if channelWriteError(w, err) {
+		if channel.WriteError(w, err) {
 			return
 		}
 		if req.ExpectedRevision == nil || *req.ExpectedRevision != old.Revision {
-			fail(w, 409, "egress_proxy_conflict", "出口代理已变更，请刷新后再编辑")
+			httpapi.Fail(w, 409, "egress_proxy_conflict", "出口代理已变更，请刷新后再编辑")
 			return
 		}
 		status = 200
 	} else {
-		req.ID = newID()
+		req.ID = store.NewID()
 	}
 	p, err := s.writeEgress(ctx, tx, req, old, "")
-	if channelWriteError(w, err) || channelWriteError(w, tx.Commit()) {
+	if channel.WriteError(w, err) || channel.WriteError(w, tx.Commit()) {
 		return
 	}
-	writeJSON(w, status, p)
+	httpapi.JSON(w, status, p)
 }
 
 func (s *Server) writeEgress(ctx context.Context, tx *sql.Tx, req egressRequest, old egressProxy, origin string) (egressProxy, error) {
@@ -160,10 +160,13 @@ func (s *Server) writeEgress(ctx context.Context, tx *sql.Tx, req egressRequest,
 	if err != nil {
 		return old, err
 	}
-	if !validName(req.Name) {
+	if !httpapi.ValidName(req.Name) {
 		return old, invalidProxy("出口代理名称长度必须为 1 至 100 个字符")
 	}
-	p := egressProxy{ID: req.ID, Name: req.Name, URL: req.URL, Username: req.Username, aad: req.ID, Bindings: json.RawMessage("[]")}
+	p := egressProxy{
+		EgressProxy: channel.EgressProxy{ID: req.ID, Name: req.Name, URL: req.URL, Username: req.Username, Bindings: json.RawMessage("[]")},
+		aad:         req.ID,
+	}
 	if req.ClearAuthentication {
 		if req.Password != "" || req.Username != nil && *req.Username != "" {
 			return old, invalidProxy("不能同时填写和清除代理认证信息")
@@ -186,7 +189,7 @@ func (s *Server) writeEgress(ctx context.Context, tx *sql.Tx, req egressRequest,
 			if len(req.Password) > 255 || strings.IndexFunc(req.Password, unicode.IsControl) >= 0 {
 				return old, invalidProxy("出口代理密码无效")
 			}
-			p.ciphertext, p.nonce, err = s.seal(req.Password, "channel-egress-proxy:"+req.ID)
+			p.ciphertext, p.nonce, err = s.vault.Seal(req.Password, "channel-egress-proxy:"+req.ID)
 			if err != nil {
 				return old, err
 			}
@@ -234,12 +237,12 @@ func (s *Server) importEgress(ctx context.Context, tx *sql.Tx, channelID string,
 		}
 		names[req.Name] = true
 		old, err := scanEgress(tx.QueryRowContext(ctx, egressSelect+" FOR UPDATE", original))
-		var issue channelIssue
-		if err != nil && (!errors.As(err, &issue) || issue.status != 404) {
+		var issue channel.Issue
+		if err != nil && (!errors.As(err, &issue) || issue.Status != 404) {
 			return err
 		}
 		if creating && old.ID != "" || !proxyIDPattern.MatchString(original) {
-			req.ID = newID()
+			req.ID = store.NewID()
 			old = egressProxy{}
 		}
 		if _, err := s.writeEgress(ctx, tx, req, old, channelID); err != nil {
@@ -264,11 +267,11 @@ func (s *Server) importEgress(ctx context.Context, tx *sql.Tx, channelID string,
 
 func (s *Server) deleteEgress(w http.ResponseWriter, r *http.Request) {
 	result, err := s.db.ExecContext(r.Context(), "DELETE FROM channel_egress_proxies WHERE id=$1", r.PathValue("id"))
-	if channelWriteError(w, err) {
+	if channel.WriteError(w, err) {
 		return
 	}
 	if n, _ := result.RowsAffected(); n == 0 {
-		fail(w, 404, "egress_proxy_not_found", "出口代理不存在")
+		httpapi.Fail(w, 404, "egress_proxy_not_found", "出口代理不存在")
 		return
 	}
 	w.WriteHeader(204)
@@ -278,7 +281,7 @@ func (s *Server) testEgress(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	client, err := s.upstreamClient(ctx, r.PathValue("id"))
-	if channelWriteError(w, err) {
+	if channel.WriteError(w, err) {
 		return
 	}
 	defer client.CloseIdleConnections()
@@ -291,5 +294,5 @@ func (s *Server) testEgress(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	fail(w, 502, "proxy_test_failed", "代理未能访问 example.com，请检查网络与认证设置")
+	httpapi.Fail(w, 502, "proxy_test_failed", "代理未能访问 example.com，请检查网络与认证设置")
 }

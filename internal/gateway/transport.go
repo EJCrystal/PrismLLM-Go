@@ -11,7 +11,10 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/EJCrystal/PrismLLM-Go/internal/channel"
+	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
 	"github.com/EJCrystal/PrismLLM-Go/internal/protocol"
+	"github.com/EJCrystal/PrismLLM-Go/internal/routing"
 )
 
 func (s *Server) upstreamClient(ctx context.Context, proxyID string) (*http.Client, error) {
@@ -27,7 +30,7 @@ func (s *Server) upstreamClient(ctx context.Context, proxyID string) (*http.Clie
 	return &http.Client{Transport: transport, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}, nil
 }
 
-func upstreamURL(c Channel, p, model string, stream bool) string {
+func upstreamURL(c channel.Channel, p, model string, stream bool) string {
 	base := c.ProtocolBaseURLs[p]
 	if base == "" {
 		base = c.BaseURL
@@ -49,7 +52,7 @@ func upstreamURL(c Channel, p, model string, stream bool) string {
 	}
 }
 
-func setAuth(header http.Header, c Channel, p, credential string) {
+func setAuth(header http.Header, c channel.Channel, p, credential string) {
 	auth := c.ProtocolAuthTypes[p]
 	if auth == "" {
 		auth = c.AuthType
@@ -85,7 +88,7 @@ func hopHeaders(h http.Header) map[string]bool {
 	return out
 }
 
-func passHeaders(in, out http.Header, c Channel, p string, ws bool) *proxyFailure {
+func passHeaders(in, out http.Header, c channel.Channel, p string, ws bool) *proxyFailure {
 	hop := hopHeaders(in)
 	if !ws && !hop["content-type"] && len(in.Values("Content-Type")) > 0 {
 		value := in.Get("Content-Type")
@@ -99,10 +102,10 @@ func passHeaders(in, out http.Header, c Channel, p string, ws bool) *proxyFailur
 	}
 	for name, values := range in {
 		key := strings.ToLower(name)
-		if hop[key] || slices.Contains(overrideManagedHeaders, key) {
+		if hop[key] || channel.ManagedHeader(key) {
 			continue
 		}
-		if slices.Contains(commonBusinessHeaders, key) || slices.Contains(passthroughAllowed[p], key) || slices.Contains(c.RequestPassthroughHeaders, key) && allowedExtraHeader(key) {
+		if slices.Contains(commonBusinessHeaders, key) || slices.Contains(passthroughAllowed[p], key) || slices.Contains(c.RequestPassthroughHeaders, key) && channel.AllowedExtraHeader(key) {
 			out[name] = slices.Clone(values)
 		}
 	}
@@ -151,21 +154,21 @@ func passResponseHeaders(out, in http.Header) {
 	}
 }
 
-func (t *proxyTurn) prepare(ctx context.Context, c candidate, body []byte, stream bool) (*http.Request, *proxyFailure) {
-	ch := *c.channel
-	endpoint := upstreamURL(ch, c.target, c.upstream, stream)
+func (t *proxyTurn) prepare(ctx context.Context, c routing.Candidate, body []byte, stream bool) (*http.Request, *proxyFailure) {
+	ch := *c.Channel
+	endpoint := upstreamURL(ch, c.Target, c.Upstream, stream)
 	header := make(http.Header)
 	if t.ws == nil {
 		header.Set("Content-Type", "application/json")
 	}
 	if ch.RequestPassthrough {
-		if f := passHeaders(t.r.Header, header, ch, c.target, t.ws != nil); f != nil {
+		if f := passHeaders(t.r.Header, header, ch, c.Target, t.ws != nil); f != nil {
 			return nil, f
 		}
 	} else {
 		var err error
-		if t.log.Protocol == protocol.Gemini && c.target != protocol.Gemini {
-			input, decodeErr := decodeRedactionObject(body)
+		if t.log.Protocol == protocol.Gemini && c.Target != protocol.Gemini {
+			input, decodeErr := httpapi.DecodeObject(body)
 			if decodeErr != nil {
 				return nil, failure(400, "invalid_json", "Gemini 请求格式错误")
 			}
@@ -175,11 +178,11 @@ func (t *proxyTurn) prepare(ctx context.Context, c candidate, body []byte, strea
 				return nil, failure(400, "invalid_json", "Gemini 请求格式错误")
 			}
 		}
-		body, err = protocol.ForChannel(ch.ID).Request(t.log.Protocol, c.target, c.upstream, body)
+		body, err = protocol.ForChannel(ch.ID).Request(t.log.Protocol, c.Target, c.Upstream, body)
 		if err != nil {
 			return nil, &proxyFailure{status: 400, code: "protocol_conversion_unsupported", message: err.Error(), retry: true}
 		}
-		body, err = t.server.configureUpstream(ctx, ch, c.target, header, body, t.r.Header, t.session)
+		body, err = t.server.upstream.Configure(ctx, ch, c.Target, header, body, t.r.Header, t.session)
 		if err != nil {
 			return nil, failure(503, "upstream_configuration_failed", "无法应用上游请求配置")
 		}
@@ -194,11 +197,11 @@ func (t *proxyTurn) prepare(ctx context.Context, c candidate, body []byte, strea
 	if ch.RequestPassthrough && passQuery(req.URL, t.r.URL.RawQuery) != nil {
 		return nil, failure(400, "invalid_passthrough_query", "请求查询参数编码无效")
 	}
-	credential, err := t.server.credential(*c.key)
+	credential, err := t.server.credential(*c.Key)
 	if err != nil {
 		return nil, &proxyFailure{status: 503, code: "credential_unavailable", message: "无法读取上游凭据", retry: true}
 	}
-	setAuth(header, ch, c.target, credential)
+	setAuth(header, ch, c.Target, credential)
 	req.Header = header
 	return req, nil
 }

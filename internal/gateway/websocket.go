@@ -9,7 +9,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/EJCrystal/PrismLLM-Go/internal/config"
+	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
 	"github.com/EJCrystal/PrismLLM-Go/internal/protocol"
+	"github.com/EJCrystal/PrismLLM-Go/internal/routing"
 	"github.com/gorilla/websocket"
 )
 
@@ -21,7 +24,7 @@ type responsesSocket struct {
 	client, upstream *websocket.Conn
 	incoming, events <-chan socketMessage
 	ctx              context.Context
-	bound            candidate
+	bound            routing.Candidate
 	ids              []string
 }
 
@@ -45,18 +48,18 @@ func socketReader(ctx context.Context, conn *websocket.Conn) <-chan socketMessag
 	}()
 	return ch
 }
-func (ws *responsesSocket) eligible(c candidate) bool {
-	if !c.channel.ResponsesWebSocket || !c.channel.RequestPassthrough || !slices.Contains(c.protocols, protocol.Responses) {
+func (ws *responsesSocket) eligible(c routing.Candidate) bool {
+	if !c.Channel.ResponsesWebSocket || !c.Channel.RequestPassthrough || !slices.Contains(c.Protocols, protocol.Responses) {
 		return false
 	}
 	if ws.upstream == nil {
 		return true
 	}
 	prior := ws.bound
-	return c.id() == prior.id() && c.key.ConfigVersion == prior.key.ConfigVersion && c.key.ciphertext == prior.key.ciphertext && c.key.EgressProxyID == prior.key.EgressProxyID &&
-		upstreamURL(*c.channel, protocol.Responses, c.upstream, true) == upstreamURL(*prior.channel, protocol.Responses, prior.upstream, true) &&
-		c.channel.AuthType == prior.channel.AuthType && c.channel.ProtocolAuthTypes[protocol.Responses] == prior.channel.ProtocolAuthTypes[protocol.Responses] &&
-		slices.Equal(c.channel.RequestPassthroughHeaders, prior.channel.RequestPassthroughHeaders) && reflect.DeepEqual(c.channel.EgressProxies, prior.channel.EgressProxies)
+	return c.ID() == prior.ID() && c.Key.ConfigVersion == prior.Key.ConfigVersion && c.Key.Ciphertext == prior.Key.Ciphertext && c.Key.EgressProxyID == prior.Key.EgressProxyID &&
+		upstreamURL(*c.Channel, protocol.Responses, c.Upstream, true) == upstreamURL(*prior.Channel, protocol.Responses, prior.Upstream, true) &&
+		c.Channel.AuthType == prior.Channel.AuthType && c.Channel.ProtocolAuthTypes[protocol.Responses] == prior.Channel.ProtocolAuthTypes[protocol.Responses] &&
+		slices.Equal(c.Channel.RequestPassthroughHeaders, prior.Channel.RequestPassthroughHeaders) && reflect.DeepEqual(c.Channel.EgressProxies, prior.Channel.EgressProxies)
 }
 func (s *Server) responsesSocket(w http.ResponseWriter, r *http.Request) {
 	k, f := s.authenticate(r, protocol.Responses)
@@ -65,12 +68,12 @@ func (s *Server) responsesSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !websocket.IsWebSocketUpgrade(r) || r.Header.Get("Sec-WebSocket-Version") != "13" || r.Header.Get("Sec-WebSocket-Key") == "" {
-		fail(w, 400, "invalid_websocket_handshake", "需要有效的 WebSocket 握手")
+		httpapi.Fail(w, 400, "invalid_websocket_handshake", "需要有效的 WebSocket 握手")
 		return
 	}
-	routes, err := s.catalog(r.Context())
+	routes, err := s.routing.Catalog(r.Context())
 	if err != nil {
-		dbError(w, err)
+		httpapi.DBError(w, err)
 		return
 	}
 	ws := &responsesSocket{}
@@ -79,15 +82,15 @@ func (s *Server) responsesSocket(w http.ResponseWriter, r *http.Request) {
 		if !k.AllowsModel(id) {
 			continue
 		}
-		if slices.ContainsFunc(route.pool, func(c candidate) bool {
-			return ws.eligible(c) && c.selectable() == "" && !c.policy.Disabled && k.AllowsRoute(c.channel.ID, c.key.ID)
+		if slices.ContainsFunc(route.Pool, func(c routing.Candidate) bool {
+			return ws.eligible(c) && c.Selectable() == "" && !c.Policy.Disabled && k.AllowsRoute(c.Channel.ID, c.Key.ID)
 		}) {
 			found = true
 			break
 		}
 	}
 	if !found {
-		fail(w, 426, "websocket_not_supported", "没有可用的原生 Responses WebSocket 渠道")
+		httpapi.Fail(w, 426, "websocket_not_supported", "没有可用的原生 Responses WebSocket 渠道")
 		return
 	}
 	upgrader := websocket.Upgrader{HandshakeTimeout: 10 * time.Second}
@@ -153,10 +156,10 @@ func (ws *responsesSocket) validate(data fields) *proxyFailure {
 	}
 	return nil
 }
-func (ws *responsesSocket) dial(ctx context.Context, req *http.Request, c candidate, s *Server) *proxyFailure {
-	dialer := websocket.Dialer{HandshakeTimeout: milliseconds("CONNECT_TIMEOUT_MS", 30000)}
-	if c.key.EgressProxyID != "" {
-		proxy, err := s.proxyURL(ctx, c.key.EgressProxyID)
+func (ws *responsesSocket) dial(ctx context.Context, req *http.Request, c routing.Candidate, s *Server) *proxyFailure {
+	dialer := websocket.Dialer{HandshakeTimeout: config.Milliseconds("CONNECT_TIMEOUT_MS", 30000)}
+	if c.Key.EgressProxyID != "" {
+		proxy, err := s.proxyURL(ctx, c.Key.EgressProxyID)
 		if err != nil {
 			return failure(502, "upstream_unreachable", "无法读取出口代理")
 		}
@@ -181,7 +184,7 @@ func (ws *responsesSocket) dial(ctx context.Context, req *http.Request, c candid
 	ws.events = socketReader(ws.ctx, conn)
 	return nil
 }
-func (t *proxyTurn) exchange(ctx context.Context, req *http.Request, c candidate) *proxyFailure {
+func (t *proxyTurn) exchange(ctx context.Context, req *http.Request, c routing.Candidate) *proxyFailure {
 	ws := t.ws
 	if ws.upstream == nil {
 		if f := ws.dial(ctx, req, c, t.server); f != nil {
@@ -197,7 +200,7 @@ func (t *proxyTurn) exchange(ctx context.Context, req *http.Request, c candidate
 	}
 	t.committed = true
 	t.log.StatusCode = 200
-	idle := time.NewTimer(milliseconds("FIRST_TOKEN_TIMEOUT_MS", 120000))
+	idle := time.NewTimer(config.Milliseconds("FIRST_TOKEN_TIMEOUT_MS", 120000))
 	defer idle.Stop()
 	current := ""
 	cancelled := false
@@ -211,7 +214,7 @@ func (t *proxyTurn) exchange(ctx context.Context, req *http.Request, c candidate
 			if !ok {
 				return failure(499, "client_disconnect", "客户端连接已断开")
 			}
-			control, err := decodeRedactionObject(msg.data)
+			control, err := httpapi.DecodeObject(msg.data)
 			_, hasID := control["response_id"]
 			if err != nil || msg.kind != websocket.TextMessage || control["type"] != "response.cancel" || cancelled || len(control) > 2 || len(control) == 2 && !hasID || hasID && (current == "" || control["response_id"] != current) {
 				return failure(400, "invalid_websocket_event", "生成中仅允许取消当前响应")
@@ -224,14 +227,14 @@ func (t *proxyTurn) exchange(ctx context.Context, req *http.Request, c candidate
 			if !ok {
 				return closed
 			}
-			data, err := decodeRedactionObject(msg.data)
+			data, err := httpapi.DecodeObject(msg.data)
 			event, _ := data["type"].(string)
 			if msg.kind != websocket.TextMessage || !utf8.Valid(msg.data) || err != nil || event == "" {
 				return failure(502, "upstream_invalid_response", "上游 WebSocket 事件无效")
 			}
-			idle.Reset(milliseconds("IDLE_TIMEOUT_MS", 60000))
+			idle.Reset(config.Milliseconds("IDLE_TIMEOUT_MS", 60000))
 			if t.log.FirstTokenMs == 0 {
-				t.log.FirstTokenMs = max(1, nowMS()-t.log.CreatedAt)
+				t.log.FirstTokenMs = max(1, time.Now().UnixMilli()-t.log.CreatedAt)
 			}
 			resp, _ := data["response"].(fields)
 			if id, _ := resp["id"].(string); id != "" && len(id) <= 512 {
@@ -239,7 +242,7 @@ func (t *proxyTurn) exchange(ctx context.Context, req *http.Request, c candidate
 			}
 			if resp["usage"] != nil {
 				raw, _ := json.Marshal(resp)
-				_, t.log.Usage, _ = protocol.Response(protocol.Responses, protocol.Responses, c.upstream, raw)
+				_, t.log.Usage, _ = protocol.Response(protocol.Responses, protocol.Responses, c.Upstream, raw)
 				t.log.UsageKnown = true
 			}
 			if ws.client.WriteMessage(websocket.TextMessage, msg.data) != nil {

@@ -7,30 +7,33 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/EJCrystal/PrismLLM-Go/internal/admin"
+	"github.com/EJCrystal/PrismLLM-Go/internal/channel"
+	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
 	"github.com/robfig/cron/v3"
 )
 
 func (s *Server) refreshKeyModels(w http.ResponseWriter, r *http.Request) {
-	c, err := s.loadChannel(r.Context(), r.PathValue("id"))
-	if channelReadError(w, err) {
+	c, err := channel.Load(r.Context(), s.db, r.PathValue("id"))
+	if httpapi.ChannelReadError(w, err) {
 		return
 	}
-	key, ok := c.key(r.PathValue("keyId"))
+	key, ok := c.Key(r.PathValue("keyId"))
 	if !ok {
-		fail(w, 404, "channel_key_not_found", "该渠道下的密钥不存在")
+		httpapi.Fail(w, 404, "channel_key_not_found", "该渠道下的密钥不存在")
 		return
 	}
-	if channelWriteError(w, s.syncKeyModels(r.Context(), c, key)) {
+	if channel.WriteError(w, s.syncKeyModels(r.Context(), c, key)) {
 		return
 	}
 	s.respondChannel(w, r, c.ID, 200)
 }
 
 func (s *Server) runModelSync(ctx context.Context) {
-	go s.resumeDetectionJobs(ctx)
 	for ctx.Err() == nil {
 		now := time.Now()
 		next := now.Truncate(time.Minute).Add(time.Minute)
@@ -50,7 +53,7 @@ func (s *Server) runModelSync(ctx context.Context) {
 		if err != nil || !schedule.Next(next.Add(-time.Minute)).Equal(next) {
 			continue
 		}
-		channels, err := s.loadChannels(ctx)
+		channels, err := channel.LoadAll(ctx, s.db)
 		if err != nil {
 			continue
 		}
@@ -77,12 +80,12 @@ func (s *Server) runModelSync(ctx context.Context) {
 	}
 }
 
-func (s *Server) syncKeyModels(parent context.Context, source Channel, key ChannelKey) error {
+func (s *Server) syncKeyModels(parent context.Context, source channel.Channel, key channel.Key) error {
 	if !source.Enabled || !key.AutoSyncModels || key.State != "ACTIVE" {
-		return channelIssue{400, "model_sync_unavailable", "请先启用渠道、密钥和定时同步"}
+		return channel.Issue{Status: 400, Code: "model_sync_unavailable", Message: "请先启用渠道、密钥和定时同步"}
 	}
 	if _, busy := s.syncingModels.LoadOrStore(key.ID, true); busy {
-		return channelIssue{409, "model_sync_in_progress", "此凭据正在同步模型，请稍后再试"}
+		return channel.Issue{Status: 409, Code: "model_sync_in_progress", Message: "此凭据正在同步模型，请稍后再试"}
 	}
 	defer s.syncingModels.Delete(key.ID)
 	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
@@ -96,7 +99,7 @@ func (s *Server) syncKeyModels(parent context.Context, source Channel, key Chann
 		return err
 	}
 	if len(models) == 0 {
-		return channelIssue{502, "model_catalog_unavailable", "上游没有返回可用模型"}
+		return channel.Issue{Status: 502, Code: "model_catalog_unavailable", Message: "上游没有返回可用模型"}
 	}
 	fresh := make([]string, len(models))
 	for i, m := range models {
@@ -107,17 +110,17 @@ func (s *Server) syncKeyModels(parent context.Context, source Channel, key Chann
 		return err
 	}
 	defer tx.Rollback()
-	c, err := lockChannel(ctx, tx, source.ID)
+	c, err := channel.Lock(ctx, tx, source.ID)
 	if err != nil {
 		return err
 	}
-	current, ok := c.key(key.ID)
+	current, ok := c.Key(key.ID)
 	if !ok || !c.Enabled || c.BaseURL != source.BaseURL || c.AuthType != source.AuthType || !slices.Equal(c.Protocols, source.Protocols) ||
 		!maps.Equal(c.ProtocolAuthTypes, source.ProtocolAuthTypes) || !maps.Equal(c.ProtocolBaseURLs, source.ProtocolBaseURLs) ||
 		!reflect.DeepEqual(c.RequestOverrides, source.RequestOverrides) || !reflect.DeepEqual(current, key) {
-		return channelIssue{409, "model_sync_source_changed", "同步期间配置或目录已变化，请刷新后重试"}
+		return channel.Issue{Status: 409, Code: "model_sync_source_changed", Message: "同步期间配置或目录已变化，请刷新后重试"}
 	}
-	now := nowMS()
+	now := time.Now().UnixMilli()
 	if !slices.Equal(fresh, key.Models) {
 		if err = replaceKeyModels(ctx, tx, key.ID, fresh); err != nil {
 			return err
@@ -147,4 +150,37 @@ func (s *Server) syncKeyModels(parent context.Context, source Channel, key Chann
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s *Server) syncSettings(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPut {
+		var req struct{ CronExpression string }
+		if !httpapi.Decode(w, r, &req) {
+			return
+		}
+		expr := strings.TrimSpace(req.CronExpression)
+		schedule, err := cron.ParseStandard(expr)
+		if len(expr) > 100 || len(strings.Fields(expr)) != 5 || err != nil || schedule.Next(time.Now()).IsZero() {
+			httpapi.Fail(w, 400, "invalid_model_sync_cron", "请填写有可执行时间的五段 cron 表达式")
+			return
+		}
+		_, err = s.db.ExecContext(r.Context(), "update upstream_model_sync_settings set cron_expression=$1,updated_at=$2 where id=1", expr, time.Now().UnixMilli())
+		if err != nil {
+			httpapi.DBError(w, err)
+			return
+		}
+		admin.Audit(r, "upstream_model_sync_settings.update", "", "", nil)
+	}
+	var expr string
+	var updated int64
+	err := s.db.QueryRowContext(r.Context(), "select cron_expression,updated_at from upstream_model_sync_settings where id=1").Scan(&expr, &updated)
+	if err != nil {
+		httpapi.DBError(w, err)
+		return
+	}
+	zone := time.Local.String()
+	if zone == "Local" {
+		zone, _ = time.Now().Zone()
+	}
+	httpapi.JSON(w, 200, fields{"cronExpression": expr, "timeZone": zone, "updatedAt": updated})
 }

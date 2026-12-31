@@ -11,17 +11,20 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
+	"github.com/EJCrystal/PrismLLM-Go/internal/testdb"
 )
 
 func TestWebSearchResponsesStream(t *testing.T) {
-	db := gatewayDatabase(t)
+	db := testdb.Open(t)
 	var searches, rounds atomic.Int32
 	searx := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		searches.Add(1)
 		if r.URL.Path != "/search" || r.URL.Query().Get("q") != "Paris weather" || r.URL.Query().Get("format") != "json" {
 			t.Errorf("unexpected SearxNG query %s", r.URL)
 		}
-		writeJSON(w, 200, fields{"results": []fields{{"url": "https://example.org/weather", "title": "Forecast", "content": "Sunny, 21 C"}}})
+		httpapi.JSON(w, 200, fields{"results": []fields{{"url": "https://example.org/weather", "title": "Forecast", "content": "Sunny, 21 C"}}})
 	}))
 	defer searx.Close()
 	t.Setenv("WEB_SEARCH_ENABLED", "true")
@@ -32,11 +35,12 @@ func TestWebSearchResponsesStream(t *testing.T) {
 	t.Setenv("ADMIN_USERNAME", "admin")
 	password := rand.Text()
 	t.Setenv("ADMIN_PASSWORD", password)
-	s, err := New(db, make([]byte, 32))
+	s, err := newServer(t.Context(), db, make([]byte, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.bootstrap(t.Context()); err != nil {
+	t.Cleanup(s.transport.CloseIdleConnections)
+	if err = s.admin.Bootstrap(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(s.Handler())
@@ -71,7 +75,7 @@ func TestWebSearchResponsesStream(t *testing.T) {
 			}
 			call := fields{"id": "search_1", "type": "function", "function": fields{"name": "web_search", "arguments": `{"query":"Paris weather"}`}}
 			assistant := fields{"role": "assistant", "content": nil, "tool_calls": []fields{call}}
-			writeJSON(w, 200, fields{"choices": []fields{{"message": assistant, "finish_reason": "tool_calls"}}, "usage": fields{"prompt_tokens": 5, "completion_tokens": 4}})
+			httpapi.JSON(w, 200, fields{"choices": []fields{{"message": assistant, "finish_reason": "tool_calls"}}, "usage": fields{"prompt_tokens": 5, "completion_tokens": 4}})
 		case 2:
 			found := false
 			for _, message := range req.Messages {
@@ -83,7 +87,7 @@ func TestWebSearchResponsesStream(t *testing.T) {
 				t.Error("missing SearxNG result for search_1")
 			}
 			assistant := fields{"role": "assistant", "content": "Paris is sunny."}
-			writeJSON(w, 200, fields{"choices": []fields{{"message": assistant, "finish_reason": "stop"}}, "usage": fields{"prompt_tokens": 15, "completion_tokens": 6}})
+			httpapi.JSON(w, 200, fields{"choices": []fields{{"message": assistant, "finish_reason": "stop"}}, "usage": fields{"prompt_tokens": 15, "completion_tokens": 6}})
 		default:
 			t.Error("unexpected extra model round")
 			http.Error(w, "too many rounds", 400)

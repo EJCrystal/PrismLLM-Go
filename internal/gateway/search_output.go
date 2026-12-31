@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/EJCrystal/PrismLLM-Go/internal/store"
 )
 
 // searchOutput retains the completed items for the terminal Responses object.
@@ -24,7 +26,7 @@ type searchOutput struct {
 func (t *proxyTurn) newSearchOutput() *searchOutput {
 	return &searchOutput{
 		turn:    t,
-		id:      "resp_" + strings.ReplaceAll(newID(), "-", "")[:24],
+		id:      "resp_" + strings.ReplaceAll(store.NewID(), "-", "")[:24],
 		created: time.Now().Unix(),
 		items:   []fields{},
 	}
@@ -57,7 +59,7 @@ func (o *searchOutput) start() {
 func (o *searchOutput) flush() *proxyFailure {
 	defer o.pending.Reset()
 	if o.turn.log.FirstTokenMs == 0 {
-		o.turn.log.FirstTokenMs = max(1, nowMS()-o.turn.log.CreatedAt)
+		o.turn.log.FirstTokenMs = max(1, time.Now().UnixMilli()-o.turn.log.CreatedAt)
 	}
 	return o.turn.writeResponse(o.pending.Bytes(), http.StatusOK, true)
 }
@@ -66,12 +68,12 @@ func (o *searchOutput) flush() *proxyFailure {
 // final response. In particular, function arguments contain nested JSON.
 func (o *searchOutput) restore(key, value string) string {
 	mask := o.turn.mask
-	if mask == nil || len(mask.bindings) == 0 {
+	if !mask.HasBindings() {
 		return value
 	}
 	data, _ := json.Marshal(map[string]string{key: value})
 	var restored map[string]string
-	if json.Unmarshal(mask.restoreJSON(data), &restored) != nil {
+	if json.Unmarshal(mask.RestoreJSON(data), &restored) != nil {
 		return value
 	}
 	return restored[key]

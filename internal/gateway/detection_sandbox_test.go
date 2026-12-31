@@ -9,22 +9,25 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
+	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
+	"github.com/EJCrystal/PrismLLM-Go/internal/store"
+	"github.com/EJCrystal/PrismLLM-Go/internal/testdb"
 )
 
 // Exercise the admin handlers in isolation. Authentication is covered by TestGatewayRoundTrip.
 func testAdminHandlers(t *testing.T) (*Server, *gatewayTest) {
 	t.Helper()
-	s, err := New(gatewayDatabase(t), make([]byte, 32))
+	s, err := newServer(t.Context(), testdb.Open(t), make([]byte, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.ctx = t.Context()
 	t.Cleanup(s.transport.CloseIdleConnections)
 	mux := http.NewServeMux()
 	s.registerChannels(mux)
-	s.registerDetection(mux)
-	s.registerUsage(mux)
-	s.registerNotifications(mux)
+	s.detection.Register(mux)
+	s.health.Register(mux)
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 	client := server.Client()
@@ -54,7 +57,7 @@ func (g *gatewayTest) testChannel(baseURL string) string {
 	return id
 }
 
-func (g *gatewayTest) runDetection(path string, input testRequest) fields {
+func (g *gatewayTest) runDetection(path string, input fields) fields {
 	g.Helper()
 	job := g.adminObject("POST", path, input, 202)
 	key, _ := job["jobId"].(string)
@@ -69,7 +72,7 @@ func (g *gatewayTest) runDetection(path string, input testRequest) fields {
 	if job["status"] != "completed" || job["runId"] == nil {
 		g.Fatalf("%s job did not complete: %v", path, job)
 	}
-	if input.JobID != "" {
+	if input["jobId"] != nil {
 		replay := g.adminObject("POST", path, input, 202)
 		if job["runId"] != replay["runId"] {
 			g.Fatalf("replayed job returned a different run: %v", replay)
@@ -94,7 +97,7 @@ func TestDetectionJobs(t *testing.T) {
 		if strings.Contains(req.Messages[0].Content, "SVG") {
 			content = "<svg><animateTransform/></svg>"
 		}
-		writeJSON(w, 200, fields{
+		httpapi.JSON(w, 200, fields{
 			"model":   "test-model",
 			"choices": []fields{{"message": fields{"content": content, "role": "assistant"}}},
 			"usage":   fields{"prompt_tokens": 15, "completion_tokens": 10, "total_tokens": 25},
@@ -102,11 +105,11 @@ func TestDetectionJobs(t *testing.T) {
 	}))
 	defer upstream.Close()
 	id := g.testChannel(upstream.URL)
-	candy := g.runDetection("iq-tests", testRequest{ChannelID: id, Model: "test-model", Benchmark: "candy", UseQuestionBank: true})
+	candy := g.runDetection("iq-tests", fields{"channelId": id, "model": "test-model", "benchmark": "candy", "useQuestionBank": true})
 	if candy["verdict"] != "passed" || candy["actualAnswer"] != "21" {
 		t.Fatalf("candy: %v", candy)
 	}
-	pelican := g.runDetection("iq-tests", testRequest{ChannelID: id, Model: "test-model", Benchmark: "pelican", JudgeID: "local"})
+	pelican := g.runDetection("iq-tests", fields{"channelId": id, "model": "test-model", "benchmark": "pelican", "judgeId": "local"})
 	if pelican["verdict"] != "review" || pelican["html"] == nil {
 		t.Fatalf("pelican: %v", pelican)
 	}
@@ -118,7 +121,7 @@ func TestDetectionJobs(t *testing.T) {
 	if err := json.Unmarshal(g.call("GET", "/admin/api/iq-tests", nil, 200), &runs); err != nil || len(runs) != 2 {
 		t.Fatalf("got %d IQ runs, want 2 (error: %v)", len(runs), err)
 	}
-	fp := g.runDetection("model-tests/fingerprint", testRequest{ChannelID: id, Model: "test-model", JobID: newID()})
+	fp := g.runDetection("model-tests/fingerprint", fields{"channelId": id, "model": "test-model", "jobId": store.NewID()})
 	// Two IQ questions and three fingerprint prompts. Replaying the job must not contact the upstream again.
 	if fp["decision"] != "unscorable" || calls.Load() != 5 {
 		t.Fatalf("fingerprint decision = %v, upstream calls = %d", fp["decision"], calls.Load())
@@ -134,16 +137,16 @@ func TestChannelHealthCountsRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	entry := requestLog{
-		RequestID: newID(), CreatedAt: nowMS() - 500, Alias: "test-model", Protocol: "chat_completions", StatusCode: 200, ChannelID: id,
-		Attempts: []logAttempt{
+	entry := requestlog.Entry{
+		RequestID: store.NewID(), CreatedAt: time.Now().UnixMilli() - 500, Alias: "test-model", Protocol: "chat_completions", StatusCode: 200, ChannelID: id,
+		Attempts: []requestlog.Attempt{
 			{ChannelID: id, StatusCode: 502, ElapsedMs: 500},
 			{ChannelID: id, StatusCode: 200, ElapsedMs: 125, FirstTokenMs: 10},
 		},
 		Stream: true, UsageKnown: true,
 	}
-	s.prepareLog(ctx, &entry)
-	if _, err = entry.insert(ctx, tx); err != nil {
+	s.logs.Prepare(ctx, &entry)
+	if _, err = entry.Insert(ctx, tx); err != nil {
 		t.Fatal(err)
 	}
 	if err = tx.Commit(); err != nil {
@@ -156,7 +159,7 @@ func TestChannelHealthCountsRetries(t *testing.T) {
 	if len(trend) != 24 || len(failures) != 1 {
 		t.Fatalf("got %d hourly buckets and %d errors, want 24 and 1", len(trend), len(failures))
 	}
-	recent, err := s.recentHealth(ctx)
+	recent, err := s.health.Recent(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
