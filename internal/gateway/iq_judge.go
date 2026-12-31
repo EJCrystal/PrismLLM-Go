@@ -1,0 +1,131 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+type iqJudge struct {
+	name, verdict, label, reason string
+	score                        *int
+	details                      map[string]string
+	checkedAt                    int64
+}
+
+func (s *Server) judgePelican(ctx context.Context, id string, work iqEvaluation) iqJudge {
+	zero := 0
+	judge := iqJudge{name: "本地结构 + 人工", verdict: "failed", label: "无法判定", reason: "模型未返回可识别的 HTML"}
+	if id == "manxue" {
+		judge.name = "满血AI HTML 分类"
+	}
+	switch {
+	case work.html == "":
+	case id == "manxue":
+		judge = s.judgeManxue(ctx, work.html)
+	case work.verdict == "failed":
+		judge.score = &zero
+		judge.reason = "未生成可解析的 HTML/SVG。"
+	case work.verdict == "incorrect":
+		judge.verdict, judge.label, judge.reason, judge.score = "incorrect", "结构未通过", "本地结构检查未全部通过。", &zero
+	default:
+		judge.verdict, judge.label, judge.reason = "review", "结构通过，待人工评分", "请结合预览人工确认鹈鹕与自行车是否可辨。"
+	}
+	if id == "local" {
+		judge.details = map[string]string{"mode": "structure"}
+	}
+	judge.checkedAt = nowMS()
+	return judge
+}
+
+type manxueAssessment struct{ Quality, Label, Reason, Source string }
+
+func (s *Server) judgeManxue(parent context.Context, document string) iqJudge {
+	timeout := min(milliseconds("IQ_JUDGE_TIMEOUT_MS", 60000), milliseconds("MANXUE_TIMEOUT_MS", 60000))
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	judge := iqJudge{name: "满血AI HTML 分类", verdict: "review", label: "无法判定", details: map[string]string{"quality": "unknown"}}
+	assessment, err := s.manxueAssessment(ctx, document)
+	if err != nil {
+		judge.reason = "无法完成满血判分"
+		if ctx.Err() != nil {
+			judge.reason = "满血判分超时"
+		}
+		return judge
+	}
+	judge.reason = clipModelText(assessment.Reason, 500)
+	if assessment.Source != "" {
+		judge.details["source"] = clipModelText(assessment.Source, 200)
+	}
+	score := 0
+	switch assessment.Quality {
+	case "normal":
+		score = 100
+		judge.verdict, judge.label, judge.score = "passed", "正常", &score
+		judge.details["quality"] = "normal"
+	case "degraded":
+		judge.verdict, judge.label, judge.score = "incorrect", "疑似降智", &score
+		judge.details["quality"] = "degraded"
+	}
+	judge.label = clipModelText(preferText(assessment.Label, judge.label), 120)
+	return judge
+}
+
+func (s *Server) manxueAssessment(ctx context.Context, document string) (manxueAssessment, error) {
+	// The HTML-only classification API requires placeholders for model access.
+	// Never send the channel URL, credentials or request headers to this service.
+	payload, err := json.Marshal(fields{"benchmark": "html", "html": document, "model": "gpt-6-astra", "api_key": "not-used", "base_url": "https://api.example.com/v1"})
+	if err != nil {
+		return manxueAssessment{}, err
+	}
+	client, err := s.upstreamClient(ctx, "")
+	if err != nil {
+		return manxueAssessment{}, err
+	}
+	base := strings.TrimRight(env("MANXUE_API_BASE_URL", "https://manxue.ai"), "/") + "/api/v1/tests"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base, bytes.NewReader(payload))
+	if err != nil {
+		return manxueAssessment{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	var taskID string
+	for {
+		response, err := client.Do(req)
+		if err != nil {
+			return manxueAssessment{}, err
+		}
+		var reply struct {
+			ID, Status string
+			Assessment *manxueAssessment
+		}
+		err = json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&reply)
+		response.Body.Close()
+		if response.StatusCode/100 != 2 || err != nil || reply.Status == "failed" || reply.Status == "cancelled" {
+			return manxueAssessment{}, fmt.Errorf("classification failed (HTTP %d)", response.StatusCode)
+		}
+		if reply.Assessment != nil {
+			return *reply.Assessment, nil
+		}
+		if taskID == "" {
+			taskID = reply.ID
+		}
+		if taskID == "" || reply.Status == "succeeded" {
+			return manxueAssessment{}, fmt.Errorf("classification returned no assessment")
+		}
+		select {
+		case <-ctx.Done():
+			return manxueAssessment{}, ctx.Err()
+		case <-time.After(1500 * time.Millisecond):
+		}
+		req, err = http.NewRequestWithContext(ctx, http.MethodGet, base+"/"+url.PathEscape(taskID), nil)
+		if err != nil {
+			return manxueAssessment{}, err
+		}
+	}
+}

@@ -1,0 +1,11 @@
+.env
+.env.local
+web/node_modules/
+web/dist/
+data/
+prismllm
+!cmd/prismllm/
+*.test
+.idea/
+.DS_Store
+.codegraph/
