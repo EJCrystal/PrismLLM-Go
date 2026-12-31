@@ -269,7 +269,7 @@ describe('渠道编辑：按协议覆盖基础地址', () => {
     state.openEdit(saved)
     await nextTick()
     let request = null
-    api.updateChannel = async (id, body) => {
+    api.updateChannelEnabled = async (id, body) => {
       request = { id, body }
       return { ...saved, enabled: false }
     }

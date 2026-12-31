@@ -141,6 +141,9 @@ func (s *Service) Observe(a requestlog.Attempt) {
 	case q.observations <- observation{e, outcome == "FAILURE", q.generation}:
 	default:
 		q.generation++
+		if s.metrics != nil {
+			s.metrics.NotificationDrops.Inc()
+		}
 	}
 }
 
@@ -335,6 +338,9 @@ func (s *Service) Run(ctx context.Context) {
 		defer timer.Stop()
 		for ctx.Err() == nil {
 			if err := s.refresh(ctx); err != nil && ctx.Err() == nil {
+				if s.metrics != nil {
+					s.metrics.NotificationFailed("health")
+				}
 				log.Printf("notification health: %T", err)
 			}
 			select {
@@ -354,6 +360,9 @@ func (s *Service) Run(ctx context.Context) {
 				q.mu.Lock()
 				q.generation++
 				q.mu.Unlock()
+				if s.metrics != nil {
+					s.metrics.NotificationFailed("observation")
+				}
 				log.Printf("notification observation: %T", err)
 			}
 		}

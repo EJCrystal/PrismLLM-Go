@@ -1,12 +1,15 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"maps"
 	"net/http"
+	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,45 +38,49 @@ func quotaProviders(w http.ResponseWriter, r *http.Request) {
 
 var quotaProviderID = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
-func (s *Server) writeQuota(ctx context.Context, tx *sql.Tx, channelID, keyID string, old *channel.Quota, input quotaRequest) error {
+func (s *Server) writeQuota(ctx context.Context, tx *sql.Tx, channelID, keyID string, old *channel.Quota, input quotaRequest) (bool, error) {
 	settings := input.Quota
 	settings.ApplyDefaults()
 	config, err := json.Marshal(settings.Config)
 	if err != nil {
-		return err
+		return false, err
 	}
 	secret := strings.TrimSpace(input.Credential)
 	if settings.ProviderID != "" && !quotaProviderID.MatchString(settings.ProviderID) || len(config) > 8192 ||
 		settings.CredentialSource != "CHANNEL_KEY" && settings.CredentialSource != "DEDICATED" ||
 		utf8.RuneCountInString(secret) > 4096 || strings.IndexFunc(secret, unicode.IsControl) >= 0 || input.ClearCredential && secret != "" {
-		return channel.Issue{Status: 400, Code: "invalid_quota_settings", Message: "额度插件配置或凭据无效"}
+		return false, channel.Issue{Status: 400, Code: "invalid_quota_settings", Message: "额度插件配置或凭据无效"}
 	}
 	var ciphertext, nonce string
 	if secret != "" {
 		ciphertext, nonce, err = s.vault.Seal(secret, "")
 		if err != nil {
-			return err
+			return false, err
 		}
 	} else if !input.ClearCredential && old != nil {
 		ciphertext, nonce = old.Ciphertext, old.Nonce
 	}
+	if old != nil && old.ProviderID == settings.ProviderID && old.CredentialSource == settings.CredentialSource &&
+		reflect.DeepEqual(old.Config, settings.Config) && old.Ciphertext == ciphertext && old.Nonce == nonce {
+		return false, nil
+	}
 	raw, err := json.Marshal(fields{"providerId": settings.ProviderID, "config": settings.Config, "credentialSource": settings.CredentialSource})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if keyID == "" {
 		_, err = tx.ExecContext(ctx, `UPDATE channels SET quota_settings=$2,quota_credential_ciphertext=$3,quota_credential_nonce=$4,updated_at=$5 WHERE id=$1`,
 			channelID, string(raw), ciphertext, nonce, time.Now().UnixMilli())
-		return err
+		return err == nil, err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO channel_key_quota_settings(key_id,settings,credential_ciphertext,credential_nonce,updated_at)
         VALUES($1,$2,$3,$4,$5) ON CONFLICT(key_id) DO UPDATE SET settings=excluded.settings,credential_ciphertext=excluded.credential_ciphertext,
         credential_nonce=excluded.credential_nonce,updated_at=excluded.updated_at`, keyID, string(raw), ciphertext, nonce, time.Now().UnixMilli())
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE channels SET updated_at=$2 WHERE id=$1", channelID, time.Now().UnixMilli())
-	return err
+	return err == nil, err
 }
 
 func (s *Server) saveChannelQuota(w http.ResponseWriter, r *http.Request) {
@@ -101,22 +108,28 @@ func (s *Server) saveChannelQuota(w http.ResponseWriter, r *http.Request) {
 		}
 		old = k.Quota
 	}
-	if channel.WriteError(w, s.writeQuota(ctx, tx, c.ID, keyID, old, input)) || channel.WriteError(w, tx.Commit()) {
+	changed, err := s.writeQuota(ctx, tx, c.ID, keyID, old, input)
+	if channel.WriteError(w, err) || channel.WriteError(w, updateChannelRevision(ctx, tx, c.ID, changed)) || channel.WriteError(w, tx.Commit()) {
 		return
 	}
 	admin.Audit(r, "channel.quota.update", "channel", c.ID, fields{"keyId": keyID, "providerId": input.ProviderID})
 	s.respondChannel(w, r, c.ID, 200)
 }
 
+type quotaTarget struct {
+	channelID, keyID string
+}
+
 type cachedQuota struct {
-	at     time.Time
-	result fields
+	signature string
+	at        time.Time
+	result    fields
 }
 
 type channelQuotaCache struct {
 	sync.Mutex
 	inFlight singleflight.Group
-	entries  map[string]cachedQuota
+	entries  map[quotaTarget]cachedQuota
 	active   int
 }
 
@@ -140,36 +153,52 @@ func (s *Server) queryChannelQuota(w http.ResponseWriter, r *http.Request) {
 			c.Quota = *k.Quota
 		}
 	}
-	signature, _ := json.Marshal([]any{c.ID, keyID, c.BaseURL, c.Quota, c.Quota.Ciphertext, c.Keys})
-	cacheKey := credential.Hash(string(signature))
+	target := quotaTarget{c.ID, keyID}
+	keys := quotaKeys(c, keyID, time.Now().UnixMilli())
+	credentials := make([][4]string, 0, len(keys))
+	for _, k := range keys {
+		credentials = append(credentials, [4]string{k.ID, k.Name, k.Ciphertext, k.Nonce})
+	}
+	// Channel API serialization omits encrypted credentials.
+	payload, _ := json.Marshal([]any{c.ID, keyID, c.BaseURL, c.AuthType, len(c.Keys), c.Quota, c.Quota.Ciphertext, c.Quota.Nonce, credentials})
+	signature := credential.Hash(string(payload))
 	cache := &s.channelQuotas
-	response, err, _ := cache.inFlight.Do(cacheKey, func() (any, error) {
+	response, err, _ := cache.inFlight.Do(signature, func() (any, error) {
 		cache.Lock()
-		if cached, ok := cache.entries[cacheKey]; ok && time.Since(cached.at) < time.Minute {
+		if cached, ok := cache.entries[target]; ok && cached.signature == signature && time.Since(cached.at) < time.Minute {
 			cache.Unlock()
 			copy := maps.Clone(cached.result)
 			copy["cached"] = true
 			return copy, nil
 		}
-		if cache.active >= 4 {
-			cache.Unlock()
-			return nil, channel.Issue{Status: 429, Code: "quota_busy", Message: "额度查询繁忙，请稍后重试"}
+		out := quotaSnapshot(c, keyID)
+		remote := c.Quota.ProviderID == "new-api" || c.Quota.ProviderID == "sub2api"
+		if remote {
+			if cache.active >= 4 {
+				cache.Unlock()
+				maps.Copy(out, quotaFailure("ERROR", "额度查询繁忙，请稍后重试"))
+				return out, nil
+			}
+			cache.active++
 		}
-		cache.active++
 		cache.Unlock()
 		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		defer cancel()
-		result := s.queryQuotaProvider(ctx, c, keyID)
+		s.queryQuotaProvider(ctx, c, keys, out)
+		now := time.Now()
+		out["checkedAt"] = now.UnixMilli()
 		cache.Lock()
 		defer cache.Unlock()
-		cache.active--
-		if ctx.Err() == nil {
-			if cache.entries == nil || len(cache.entries) >= 1024 {
-				cache.entries = make(map[string]cachedQuota)
-			}
-			cache.entries[cacheKey] = cachedQuota{time.Now(), result}
+		if remote {
+			cache.active--
 		}
-		return result, nil
+		if ctx.Err() == context.DeadlineExceeded {
+			maps.Copy(out, quotaFailure("ERROR", "额度查询超时，请稍后重试"))
+		}
+		if ctx.Err() == nil {
+			cache.put(target, cachedQuota{signature: signature, at: now, result: out})
+		}
+		return out, nil
 	})
 	if channel.WriteError(w, err) {
 		return
@@ -178,46 +207,110 @@ func (s *Server) queryChannelQuota(w http.ResponseWriter, r *http.Request) {
 	httpapi.JSON(w, 200, response)
 }
 
-func (s *Server) queryQuotaProvider(ctx context.Context, c channel.Channel, keyID string) fields {
-	q := c.Quota
-	refs := []fields{}
-	out := fields{"channelId": c.ID, "providerId": q.ProviderID, "scope": "CHANNEL", "cached": false, "sharedKeyCount": len(c.Keys), "attemptedKeys": refs, "checkedAt": time.Now().UnixMilli()}
+// put is called with the cache locked.
+func (cache *channelQuotaCache) put(target quotaTarget, result cachedQuota) {
+	if cache.entries == nil {
+		cache.entries = make(map[quotaTarget]cachedQuota)
+	}
+	if _, exists := cache.entries[target]; !exists && len(cache.entries) >= 1024 {
+		var oldest quotaTarget
+		var at time.Time
+		for key, entry := range cache.entries {
+			if at.IsZero() || entry.at.Before(at) {
+				oldest, at = key, entry.at
+			}
+		}
+		delete(cache.entries, oldest)
+	}
+	cache.entries[target] = result
+}
+
+func quotaKeys(c channel.Channel, keyID string, now int64) []channel.Key {
+	if c.Quota.CredentialSource == "DEDICATED" {
+		return nil
+	}
+	keys := make([]channel.Key, 0, len(c.Keys))
+	for _, key := range c.Keys {
+		if key.CredentialSet && (keyID == "" && key.Routable(now) || keyID == key.ID) {
+			keys = append(keys, key)
+		}
+	}
+	slices.SortFunc(keys, func(a, b channel.Key) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
+	})
+	return keys[:min(len(keys), 2)]
+}
+
+func quotaSnapshot(c channel.Channel, keyID string) fields {
+	out := fields{"channelId": c.ID, "providerId": c.Quota.ProviderID, "scope": "CHANNEL", "cached": false,
+		"sharedKeyCount": len(c.Keys), "attemptedKeys": []fields{}, "checkedAt": time.Now().UnixMilli()}
 	if keyID != "" {
 		out["scope"], out["targetKeyId"] = "KEY", keyID
 	}
-	if q.ProviderID == "" {
-		out["status"], out["message"] = "DISABLED", "未启用额度查询"
-		return out
-	}
-	if q.ProviderID != "new-api" && q.ProviderID != "sub2api" {
-		out["status"], out["message"] = "UNSUPPORTED", "没有安装该额度插件"
-		return out
-	}
-	out["status"], out["message"] = "ERROR", "没有可用于查询的凭据"
-	if q.CredentialSource == "DEDICATED" {
-		if secret, err := s.vault.Open(q.Ciphertext, q.Nonce, ""); err == nil && secret != "" {
-			out["credentialSource"] = "DEDICATED"
-			delete(out, "message")
-			maps.Copy(out, queryQuota(ctx, c, secret))
+	return out
+}
+
+func (s *Server) queryQuotaProvider(ctx context.Context, c channel.Channel, keys []channel.Key, out fields) {
+	q := c.Quota
+	switch q.ProviderID {
+	case "":
+		message := "此渠道未启用额度查询"
+		if out["scope"] == "KEY" {
+			message = "此密钥未启用额度查询，请先单独配置其所属账户"
 		}
-		return out
+		maps.Copy(out, quotaFailure("DISABLED", message))
+		return
+	case "new-api", "sub2api":
+	default:
+		maps.Copy(out, quotaFailure("UNSUPPORTED", "额度插件未安装或加载失败，请检查插件目录并重启网关"))
+		return
 	}
-	for _, k := range c.Keys {
-		if keyID == "" && !k.Routable(time.Now().UnixMilli()) {
-			continue
+	if q.CredentialSource == "DEDICATED" {
+		if q.Ciphertext == "" {
+			maps.Copy(out, quotaFailure("ERROR", "尚未设置独立额度查询凭据，请先保存系统访问令牌"))
+			return
+		}
+		secret, err := s.vault.Open(q.Ciphertext, q.Nonce, "")
+		if err != nil || secret == "" {
+			maps.Copy(out, quotaFailure("ERROR", "额度插件查询失败，请检查上游接口和插件配置"))
+			return
+		}
+		out["credentialSource"] = "DEDICATED"
+		maps.Copy(out, queryQuota(ctx, c, secret))
+		return
+	}
+	if len(keys) == 0 {
+		maps.Copy(out, quotaFailure("ERROR", "没有可用于额度查询的启用密钥"))
+		return
+	}
+	refs := make([]fields, 0, len(keys))
+	secrets := make([]string, 0, len(keys))
+	result := quotaFailure("ERROR", "密钥凭据暂不可用，无法查询额度")
+	for _, k := range keys {
+		if ctx.Err() != nil {
+			break
 		}
 		secret, err := s.credential(k)
 		if err != nil || secret == "" {
 			continue
 		}
-		ref := fields{"id": k.ID, "name": strings.ReplaceAll(k.Name, secret, "[REDACTED]")}
+		secrets = append(secrets, secret)
+		name := quotaText(k.Name, 120, secrets)
+		if name == "" {
+			name = "未命名密钥"
+		}
+		ref := fields{"id": k.ID, "name": name}
 		refs = append(refs, ref)
 		out["queryKey"], out["attemptedKeys"], out["credentialSource"] = ref, refs, "CHANNEL_KEY"
-		delete(out, "message")
-		maps.Copy(out, queryQuota(ctx, c, secret))
-		if out["status"] != "AUTHENTICATION_FAILED" || len(refs) == 2 {
+		result = queryQuota(ctx, c, secret)
+		if result["status"] != "AUTHENTICATION_FAILED" {
 			break
 		}
 	}
-	return out
+	for field, limit := range map[string]int{"message": 300, "unit": 40, "planName": 120} {
+		if value, ok := result[field].(string); ok {
+			result[field] = quotaText(value, limit, secrets)
+		}
+	}
+	maps.Copy(out, result)
 }

@@ -25,16 +25,16 @@ import (
 	"github.com/EJCrystal/PrismLLM-Go/internal/config"
 	"github.com/EJCrystal/PrismLLM-Go/internal/credential"
 	"github.com/EJCrystal/PrismLLM-Go/internal/detection"
+	"github.com/EJCrystal/PrismLLM-Go/internal/durable"
 	"github.com/EJCrystal/PrismLLM-Go/internal/health"
 	"github.com/EJCrystal/PrismLLM-Go/internal/keypolicy"
+	"github.com/EJCrystal/PrismLLM-Go/internal/metrics"
 	"github.com/EJCrystal/PrismLLM-Go/internal/notification"
-	"github.com/EJCrystal/PrismLLM-Go/internal/redaction"
 	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
 	"github.com/EJCrystal/PrismLLM-Go/internal/routing"
 	"github.com/EJCrystal/PrismLLM-Go/internal/store"
 	"github.com/EJCrystal/PrismLLM-Go/internal/upstream"
 	"github.com/EJCrystal/PrismLLM-Go/internal/usage"
-	"github.com/EJCrystal/PrismLLM-Go/internal/websearch"
 )
 
 type fields = map[string]any
@@ -44,6 +44,8 @@ type Server struct {
 	ctx                context.Context
 	trusted            []netip.Prefix
 	transport          *http.Transport
+	telemetry          *metrics.Registry
+	sockets            *socketSessions
 	channelQuotas      channelQuotaCache
 	syncingModels      sync.Map
 	stopping           atomic.Bool
@@ -55,13 +57,11 @@ type Server struct {
 	routing       *routing.Router
 	logs          *requestlog.Service
 	health        *health.Service
-	redaction     *redaction.Service
 	usage         *usage.Service
 	notifications *notification.Service
 	detection     *detection.Service
 	keyPolicy     *keypolicy.Service
 	upstream      *upstream.Service
-	webSearch     *websearch.Service
 }
 
 func New(db *sql.DB, key []byte) (*Server, error) {
@@ -77,7 +77,11 @@ func newServer(ctx context.Context, db *sql.DB, key []byte) (*Server, error) {
 	transport.DialContext = (&net.Dialer{Timeout: config.Milliseconds("CONNECT_TIMEOUT_MS", 30000), KeepAlive: 30 * time.Second}).DialContext
 	transport.MaxIdleConnsPerHost = 64
 	transport.Proxy = nil
-	s := &Server{db: db, ctx: ctx, transport: transport, vault: vault}
+	s := &Server{db: db, ctx: ctx, transport: transport, vault: vault, telemetry: metrics.New()}
+	s.sockets, err = newSocketSessions(s.telemetry)
+	if err != nil {
+		return nil, err
+	}
 	for _, v := range strings.Split(os.Getenv("TRUSTED_PROXY_CIDRS"), ",") {
 		v = strings.TrimSpace(v)
 		if v == "" {
@@ -95,15 +99,24 @@ func newServer(ctx context.Context, db *sql.DB, key []byte) (*Server, error) {
 	}
 	s.routing = routing.New(db)
 	s.admin = admin.New(ctx, db, s.sourceIP, s.routing)
+	s.admin.SetMetrics(s.telemetry)
+	s.admin.EnableAuditJournal(vault)
 	s.clients = client.New(db, s.routing)
 	s.logs = requestlog.New(ctx, db)
 	s.health = health.New(db, s.logs)
-	s.redaction = redaction.New(db, key, s.logs)
+	s.health.SetRouting(s.routing)
 	s.usage = usage.New(db, vault, s.logs, s.admin.LogsChanged)
+	s.usage.SetMetrics(s.telemetry)
 	s.notifications = notification.New(db, vault, s.health.Recent)
-	s.keyPolicy = keypolicy.New(db)
+	s.notifications.SetMetrics(s.telemetry)
+	s.keyPolicy, err = keypolicy.New(db, vault)
+	if err != nil {
+		return nil, err
+	}
+	s.keyPolicy.SetMetrics(s.telemetry)
+	s.health.SetAdmissionBlocks(s.upstreamAdmissionBlocks)
+	s.registerRuntimeMetrics()
 	s.upstream = upstream.New(db, transport)
-	s.webSearch = websearch.New(db, vault)
 	judgeClient, err := s.upstreamClient(ctx, "")
 	if err != nil {
 		return nil, err
@@ -149,22 +162,25 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	adminMux := http.NewServeMux()
 	s.admin.Register(adminMux)
+	adminMux.HandleFunc("GET /admin/api/readiness", s.adminReadiness)
+	adminMux.HandleFunc("GET /admin/api/runtime-status", s.runtimeStatus)
 	s.registerChannels(adminMux)
 	s.clients.Register(adminMux)
+	adminMux.HandleFunc("GET /admin/api/client-keys/{id}/route-preview", s.routePreview)
+	adminMux.HandleFunc("GET /admin/api/responses-connections", s.responseConnections)
+	adminMux.HandleFunc("DELETE /admin/api/responses-connections/{id}", s.disconnectResponse)
 	s.routing.Register(adminMux)
-	s.logs.Register(adminMux, s.redaction.HasComparison)
+	s.logs.Register(adminMux)
 	s.health.Register(adminMux)
-	s.redaction.Register(adminMux)
 	s.notifications.Register(adminMux)
 	s.detection.Register(adminMux)
 	s.keyPolicy.Register(adminMux)
 	s.upstream.Register(adminMux)
-	s.webSearch.Register(adminMux)
 	adminMux.HandleFunc("GET /admin/api/model-prices/reference", s.priceReference)
 	adminMux.HandleFunc("POST /admin/api/model-suggestions", s.modelSuggestions)
 	adminMux.HandleFunc("GET /admin/api/upstream-model-sync-settings", s.syncSettings)
 	adminMux.HandleFunc("PUT /admin/api/upstream-model-sync-settings", s.syncSettings)
-	mux.Handle("/admin/api/", s.admin.Auth(adminMux))
+	mux.Handle("/admin/api/", s.adminStorageGate(s.admin.Auth(adminMux)))
 	dir := config.String("STATIC_DIR", "web/dist")
 	mux.HandleFunc("/admin/", func(w http.ResponseWriter, r *http.Request) {
 		relative := strings.TrimPrefix(r.URL.Path, "/admin/")
@@ -179,16 +195,8 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/admin/", http.StatusFound) })
 	mux.HandleFunc("GET /health/live", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") })
-	mux.HandleFunc("GET /health/ready", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		defer cancel()
-		if s.stopping.Load() || s.db.PingContext(ctx) != nil {
-			http.Error(w, "unavailable", 503)
-			return
-		}
-		io.WriteString(w, "ok")
-	})
-	mux.HandleFunc("GET /metrics", s.metrics)
+	mux.HandleFunc("GET /health/ready", s.healthReady)
+	mux.Handle("GET /metrics", s.telemetry.Handler())
 	s.registerProxy(mux)
 	origins := strings.Split(os.Getenv("CORS_ORIGINS"), ",")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -211,15 +219,6 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
-func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	ready := 0
-	if !s.stopping.Load() && s.db.PingContext(r.Context()) == nil {
-		ready = 1
-	}
-	fmt.Fprintf(w, "prism_gateway_database_ready %d\nprism_gateway_requests_total %d\nprism_gateway_failures_total %d\nprism_gateway_dropped_logs_total %d\n", ready, s.requests.Load(), s.failures.Load(), s.usage.Dropped())
-}
-
 func Run(ctx context.Context) error {
 	if err := config.LoadDotEnv(); err != nil {
 		return err
@@ -228,6 +227,11 @@ func Run(ctx context.Context) error {
 	if err != nil || len(key) != 32 {
 		return errors.New("GATEWAY_MASTER_KEY requires 32 bytes encoded as base64")
 	}
+	lock, err := durable.LockDirectory(durable.Directory())
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	db, err := store.Open(ctx, config.String("DATABASE_URL", "postgresql://localhost:5432/llm_gateway"), config.String("DATABASE_USER", "llm_gateway"), config.String("DATABASE_PASSWORD", "llm_gateway"))
 	if err != nil {
 		return err
@@ -237,9 +241,16 @@ func Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := s.routing.RestoreCooldowns(ctx); err != nil {
+		return fmt.Errorf("restore routing cooldowns: %w", err)
+	}
 	if err = s.admin.Bootstrap(ctx); err != nil {
 		return err
 	}
+	if err := s.logs.MarkCompressionInterrupted(ctx); err != nil {
+		return fmt.Errorf("restore request body compression state: %w", err)
+	}
+	s.checkReadiness(ctx)
 	server := &http.Server{Addr: ":" + config.String("PORT", "8080"), Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	listener, err := net.Listen("tcp", server.Addr)
 	if err != nil {
@@ -247,7 +258,17 @@ func Run(ctx context.Context) error {
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
-	go s.usage.Run(ctx)
+	// Keep the lock until the writers have stopped, including after HTTP drain.
+	journalCtx, stopJournals := context.WithCancel(context.WithoutCancel(ctx))
+	var journals sync.WaitGroup
+	journals.Go(func() { s.usage.Run(journalCtx) })
+	journals.Go(func() { s.keyPolicy.Run(journalCtx) })
+	journals.Go(func() { s.admin.RunAuditJournal(journalCtx) })
+	journals.Go(func() { s.routing.RunCooldownWrites(journalCtx) })
+	defer func() {
+		stopJournals()
+		journals.Wait()
+	}()
 	go s.logs.ScheduleCleanup(ctx)
 	go s.health.IndexHistorical(ctx)
 	go s.routing.RunHistory(ctx)
@@ -262,11 +283,13 @@ func Run(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 	s.stopping.Store(true)
+	s.telemetry.SetDatabaseReady(false)
 	drain, cancel := context.WithTimeout(context.Background(), config.Milliseconds("DRAIN_TIMEOUT_MS", 30000))
 	defer cancel()
 	if err = server.Shutdown(drain); err != nil {
 		server.Close()
 	}
+	s.sockets.wait(drain)
 	s.transport.CloseIdleConnections()
 	return err
 }

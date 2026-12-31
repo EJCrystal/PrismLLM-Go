@@ -14,6 +14,7 @@ import (
 
 	"github.com/EJCrystal/PrismLLM-Go/internal/admin"
 	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
+	"github.com/EJCrystal/PrismLLM-Go/internal/protocol"
 	"github.com/EJCrystal/PrismLLM-Go/internal/store"
 )
 
@@ -148,19 +149,26 @@ func (r priceRates) rate(category int) string {
 // Charge prices each token category independently and rounds the complete
 // request to the ledger's scale. It returns an empty string for unpriced usage.
 func (p Price) Charge(l Entry) string {
+	return p.charge(l.Usage, l.usageFields(), l.StatusCode >= 200 && l.StatusCode < 300 && l.ErrorCode == "")
+}
+
+func (p Price) charge(u protocol.Usage, fields protocol.UsageFields, succeeded bool) string {
 	if p.Currency != "USD" {
 		return ""
 	}
 	if p.Mode == "per_request" {
-		if p.PerRequest == nil || l.StatusCode < 200 || l.StatusCode >= 300 || l.ErrorCode != "" {
+		if p.PerRequest == nil {
 			return ""
+		}
+		if !succeeded {
+			return "0.00000000"
 		}
 		return *p.PerRequest
 	}
-	if !l.UsageKnown {
+	const required = protocol.UsageInput | protocol.UsageOutput
+	if fields&required != required {
 		return ""
 	}
-	u := l.Usage
 	input := max(int64(0), u.Input)
 	read := min(input, max(0, u.Cached))
 	write := min(input-read, max(0, u.CacheWrite))

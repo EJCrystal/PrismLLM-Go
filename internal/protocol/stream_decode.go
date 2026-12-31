@@ -4,19 +4,27 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
+	"strings"
 )
 
 type streamDelta struct {
-	start    bool
-	boundary bool
-	parts    []part
+	start      bool
+	boundary   bool
+	firstToken bool
+	parts      []part
+	responses  object
+	chatError  object
 }
 
 type streamDecoder struct {
 	Converter
 	from, to, id            string
-	fields                  usageFields
+	usageObserver           UsageObserver
 	usage                   Usage
+	wireUsage               Usage
+	wireUsageFields         usageFields
+	outcome                 ResponsesOutcome
 	finish                  reason
 	done, toolSeen, refused bool
 	nextCall                int64
@@ -41,20 +49,41 @@ func (d *streamDecoder) decodeEvent(data []byte, event string) (streamDelta, err
 		}
 		return delta, errors.New("invalid upstream SSE JSON event")
 	}
-	if in["type"] == nil && event != "" {
+	if strings.TrimSpace(str(in["type"])) == "" && event != "" {
 		in["type"] = event
 	}
-	d.usage = d.fields.read(d.from, in)
+	d.usage = d.usageObserver.Observe(d.from, in)
+	d.wireUsage = d.usage
+	if d.wireUsageFields != nil {
+		// Messages and Gemini translate split raw counters as one usage object.
+		maps.Copy(d.wireUsageFields, eventUsage(d.from, in))
+		d.wireUsage = d.wireUsageFields.parse(d.from, true)
+	}
+	if d.from == Responses {
+		d.outcome = ResponsesTerminal(in, true)
+		if d.outcome.Code == "responses_cancelled" || d.outcome.Code == "responses_failed" {
+			message := "upstream response did not complete"
+			if err := upstreamError(in); err != nil {
+				message = err.Error()
+			}
+			delta.responses, delta.firstToken = in, true
+			return delta, &StreamError{Code: d.outcome.Code, Message: message}
+		}
+	}
 	if err := upstreamError(in); err != nil {
 		code := d.from + "_failed"
 		if d.from == Chat {
 			code = "chat_failed"
+			if in["error"] != nil {
+				delta.chatError, delta.firstToken = in, true
+			}
 		}
 		return delta, &StreamError{Code: code, Message: err.Error()}
 	}
 	d.id = first(d.id, responseID(in))
 	switch d.from {
 	case Chat:
+		delta.firstToken = true
 		choice := firstObject(in["choices"])
 		message := obj(choice["delta"])
 		if message == nil {
@@ -67,11 +96,14 @@ func (d *streamDecoder) decodeEvent(data []byte, event string) (streamDelta, err
 		}
 	case Messages:
 		delta = d.messages(in)
+		delta.firstToken = in["type"] == "content_block_start" || in["type"] == "content_block_delta"
 	case Responses:
 		if len(d.sealed) > 0 && d.sealedBytes+len(data) > maxStreamState {
 			return delta, ErrEventTooLarge
 		}
 		delta = d.responses(in)
+		delta.responses = in
+		delta.firstToken = d.outcome.Terminal || strings.HasSuffix(str(in["type"]), ".delta")
 	case Gemini:
 		if obj(in["promptFeedback"])["blockReason"] != nil {
 			d.done = true
@@ -79,6 +111,12 @@ func (d *streamDecoder) decodeEvent(data []byte, event string) (streamDelta, err
 			break
 		}
 		choice := firstObject(in["candidates"])
+		for _, candidate := range list(in["candidates"]) {
+			if len(list(obj(obj(candidate)["content"])["parts"])) > 0 {
+				delta.firstToken = true
+				break
+			}
+		}
 		delta.parts = geminiParts(choice)
 		for i := range delta.parts {
 			p := &delta.parts[i]
@@ -198,14 +236,17 @@ func (d *streamDecoder) responses(in object) streamDelta {
 		}
 	case "response.output_item.done":
 		event.parts = d.responseSnapshot(item, index, false)
-	case "response.completed", "response.incomplete":
+	case "response.completed", "response.done", "response.incomplete":
 		response := obj(in["response"])
+		if response == nil {
+			response = in
+		}
 		for i, v := range list(response["output"]) {
 			event.parts = append(event.parts, d.responseSnapshot(obj(v), int64(i), true)...)
 		}
 		d.done = true
 		d.finish = responsesReason(response)
-		if in["type"] == "response.incomplete" && d.finish == stop {
+		if d.outcome.Code == "responses_incomplete" && d.finish == stop {
 			d.finish = length
 		}
 	}

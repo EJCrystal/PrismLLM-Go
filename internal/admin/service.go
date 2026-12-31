@@ -12,12 +12,15 @@ import (
 	"time"
 
 	"github.com/EJCrystal/PrismLLM-Go/internal/config"
+	"github.com/EJCrystal/PrismLLM-Go/internal/metrics"
 	"github.com/EJCrystal/PrismLLM-Go/internal/store"
 )
 
 // Service owns the session lock and event counters for one gateway instance.
 type Service struct {
 	db         *sql.DB
+	metrics    *metrics.Registry
+	audits     *auditJournal
 	sourceIP   func(*http.Request) string
 	activity   Activity
 	done       <-chan struct{}
@@ -30,6 +33,8 @@ type Service struct {
 func New(ctx context.Context, db *sql.DB, sourceIP func(*http.Request) string, activity Activity) *Service {
 	return &Service{db: db, sourceIP: sourceIP, activity: activity, done: ctx.Done()}
 }
+
+func (s *Service) SetMetrics(m *metrics.Registry) { s.metrics = m }
 
 // Bootstrap creates the configured administrator on the first startup.
 func (s *Service) Bootstrap(ctx context.Context) error {

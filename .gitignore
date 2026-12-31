@@ -9,3 +9,4 @@ prismllm
 .idea/
 .DS_Store
 .codegraph/
+/internal/usage/testdata/usage-v1/

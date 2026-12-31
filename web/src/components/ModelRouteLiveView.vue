@@ -86,6 +86,7 @@ const maskNames = ref(readMaskPreference())
 const selectedTraceKey = ref('')
 const onlyIssues = ref(false)
 const modelFilter = ref('')
+const emit = defineEmits<{ 'request-logs': [requestId: string] }>()
 const traceListLimit = ref(TRACE_PAGE_SIZE)
 const expandedRoutes = ref(false)
 const expandedCandidateRoutes = ref<Set<string>>(new Set())
@@ -1430,6 +1431,7 @@ onBeforeUnmount(() => {
               </div>
               <p class="muted small live-trace-id">
                 请求 ID <code>{{ trace.requestId }}</code> · 协议 <code>{{ trace.protocol }}</code>{{ trace.stream ? ' · 流式' : '' }}
+                <button type="button" class="button ghost mini" @click="emit('request-logs', trace.requestId)">查看请求日志</button>
                 <template v-if="trace.routeFingerprint != null"> · 路由指纹 <code :title="trace.routeFingerprint">{{ trace.routeFingerprint.slice(0, 8) }}</code></template>
               </p>
             </div>

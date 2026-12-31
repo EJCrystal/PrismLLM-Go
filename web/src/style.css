@@ -6700,6 +6700,7 @@ textarea:disabled {
 
 .report-custom-range {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   min-width: 0;
@@ -7109,6 +7110,11 @@ textarea:disabled {
   text-align: center;
 }
 
+.usage-rate-note { padding: 8px 16px; line-height: 1.65; overflow-wrap: anywhere; }
+.usage-trend-panel { scroll-margin-top: 16px; }
+
+.usage-dimension-panel { container-type: inline-size; }
+
 .usage-dimension-head {
   align-items: flex-start;
   flex-wrap: wrap;
@@ -7133,6 +7139,43 @@ textarea:disabled {
 .usage-dimension-name small,
 .usage-dimension-table td small {
   display: block;
+}
+
+@container (max-width: 720px) {
+  .usage-dimension-table,
+  .usage-dimension-table tbody { display: block; }
+  .usage-dimension-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .usage-dimension-table tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 14px;
+    padding: 14px 16px;
+    border-top: 1px solid var(--glass-line);
+  }
+  .usage-dimension-table tr td,
+  .usage-dimension-table td:not(:first-child) {
+    min-width: 0;
+    max-width: none;
+    padding: 0;
+    border: 0;
+    text-align: left;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .usage-dimension-table td:first-child { align-self: center; }
+  .usage-dimension-table td:last-child { grid-area: 1 / 2; text-align: right; font-weight: 650; }
+  .usage-dimension-table td:last-child small { font-weight: 400; }
+  .usage-dimension-table td[data-label]::before {
+    content: attr(data-label);
+    margin-right: 6px;
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--muted);
+  }
+  .usage-errors-table td:first-child { grid-column: span 2; }
+  .usage-errors-table td:last-child { grid-area: auto; text-align: left; }
+  .usage-dimension-tabs { display: grid; width: 100%; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .usage-dimension-tabs button { min-height: 34px; padding-inline: 4px; }
 }
 
 .usage-dimension-name strong {
@@ -7170,20 +7213,38 @@ textarea:disabled {
   padding: 15px 18px 17px;
 }
 
+.usage-error-row,
+.report-log-link {
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--brand);
+  cursor: pointer;
+}
+.usage-error-row:disabled,
+.report-log-link:disabled { cursor: default; opacity: 0.65; }
+.usage-error-row:hover:not(:disabled) code,
+.report-log-link:hover:not(:disabled) code { text-decoration: underline; }
+.report-log-link { display: inline-flex; align-items: center; gap: 6px; text-align: left; }
+.report-log-link code { overflow-wrap: anywhere; }
+.report-log-link svg { flex-shrink: 0; }
 .usage-error-row {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
 }
 
-.usage-error-row > div:first-child {
+.usage-error-summary {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  gap: 6px;
   min-width: 0;
 }
 
 .usage-error-row code {
+  margin-right: auto;
   overflow: hidden;
   padding: 2px 6px;
   border-radius: 5px;
@@ -7202,9 +7263,9 @@ textarea:disabled {
   font-size: 11px;
 }
 
-.usage-error-row span {
+.usage-error-summary span {
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
   white-space: nowrap;
 }
 
@@ -7358,13 +7419,14 @@ textarea:disabled {
     flex-direction: column;
   }
 
-  .usage-dimension-tabs {
-    width: 100%;
-  }
-
-  .usage-dimension-tabs button {
-    flex: 1 0 auto;
-  }
+  .usage-trend-controls .usage-segmented { display: flex; width: 100%; }
+  .usage-trend-controls .usage-segmented button { flex: 1 1 auto; padding-inline: 4px; min-height: 34px; }
+  .usage-report-page .report-panel-title { flex-direction: row; align-items: center; }
+  .usage-report-page .report-filter-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .usage-report-page .report-reset { grid-column: 1 / -1; }
+  .usage-report-page .report-filter-fields .is-active .filter-chip-label { display: none; }
+  .usage-report-page .report-filter-fields .filter-chip-value { max-width: 100%; padding-inline: 0; border: 0; background: none; }
+  .usage-report-page .report-filter-fields .filter-select-trigger { width: 100%; min-width: 0; }
 }
 
 /* Shared admin controls: data stays prominent; floating controls escape table clipping. */

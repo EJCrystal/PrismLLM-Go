@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/EJCrystal/PrismLLM-Go/internal/channel"
 	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
 	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
 	"github.com/EJCrystal/PrismLLM-Go/internal/routing"
@@ -14,12 +15,39 @@ import (
 
 // Service reads activity and maintains the attempt index for older request logs.
 type Service struct {
-	db   *sql.DB
-	logs *requestlog.Service
+	db              *sql.DB
+	logs            *requestlog.Service
+	routing         *routing.Router
+	admissionBlocks func(context.Context, map[string]channel.Limits, time.Time) (map[string]string, error)
+}
+
+type reportRange struct {
+	duration int64
+	bucket   int64
+}
+
+var reportRanges = map[string]reportRange{
+	"15m": {15 * minuteMillis, minuteMillis},
+	"1h":  {hourMillis, 5 * minuteMillis},
+	"6h":  {6 * hourMillis, 15 * minuteMillis},
+	"24h": {dayMillis, hourMillis},
+	"7d":  {7 * dayMillis, 6 * hourMillis},
+	"15d": {15 * dayMillis, dayMillis},
+	"30d": {30 * dayMillis, dayMillis},
 }
 
 func New(db *sql.DB, logs *requestlog.Service) *Service {
 	return &Service{db: db, logs: logs}
+}
+
+// SetRouting connects cooldown state and history before serving requests.
+func (s *Service) SetRouting(router *routing.Router) {
+	s.routing = router
+}
+
+// SetAdmissionBlocks connects the live, read-only upstream admission preview.
+func (s *Service) SetAdmissionBlocks(check func(context.Context, map[string]channel.Limits, time.Time) (map[string]string, error)) {
+	s.admissionBlocks = check
 }
 
 // Register adds the channel overview and detail endpoints to the admin mux.
@@ -37,7 +65,7 @@ func (s *Service) Recent(ctx context.Context) (map[string]Snapshot, error) {
 	defer tx.Rollback()
 	now := time.Now().UnixMilli()
 	p := window{from: now - hourMillis, to: now, tx: tx}
-	channels, err := p.channels(ctx)
+	channels, err := healthChannels(ctx, tx, "", now)
 	if err != nil {
 		return nil, err
 	}
@@ -55,9 +83,9 @@ func (s *Service) handleReport(w http.ResponseWriter, r *http.Request) {
 	if !query.Has("window") {
 		windowName = "24h"
 	}
-	days := map[string]int64{"24h": 1, "7d": 7, "15d": 15, "30d": 30}[windowName]
-	if days == 0 {
-		httpapi.Fail(w, 400, "invalid_health_window", "时间范围仅支持 24h、7d、15d、30d")
+	rangeSpec, ok := reportRanges[windowName]
+	if !ok {
+		httpapi.Fail(w, 400, "invalid_health_window", "时间范围仅支持 15m、1h、6h、24h、7d、15d、30d")
 		return
 	}
 	ctx := r.Context()
@@ -66,10 +94,36 @@ func (s *Service) handleReport(w http.ResponseWriter, r *http.Request) {
 		httpapi.DBError(w, err)
 		return
 	}
-	cooldowns, err := routing.Cooldowns(ctx, s.db)
-	if err != nil {
-		httpapi.DBError(w, err)
-		return
+	now := time.Now()
+	channelID := r.PathValue("id")
+	var channels []channelInfo
+	var blocks map[string]string
+	if channelID != "" {
+		channels, err = healthChannels(ctx, s.db, channelID, now.UnixMilli())
+		if err == nil && len(channels) == 0 {
+			err = sql.ErrNoRows
+		}
+		if httpapi.ChannelReadError(w, err) {
+			return
+		}
+		// Check admission before taking a report transaction, so it can query
+		// the ledger without needing a second pooled connection.
+		if s.admissionBlocks != nil {
+			targets := make(map[string]channel.Limits, len(channels[0].keys))
+			for _, key := range channels[0].keys {
+				key.RateLimit.ResetRevision = key.QuotaRevision
+				targets[key.ID] = key.RateLimit
+			}
+			blocks, err = s.admissionBlocks(ctx, targets, now)
+			if httpapi.ChannelReadError(w, err) {
+				return
+			}
+		}
+	}
+	var cooldowns map[string]routing.Cooldown
+	var history func(string, int64, int64) []routing.CooldownEvent
+	if s.routing != nil {
+		cooldowns, history = s.routing.Cooldowns(), s.routing.CooldownEvents
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
@@ -77,9 +131,14 @@ func (s *Service) handleReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	now := time.Now().UnixMilli()
-	p := window{from: now - days*dayMillis, to: now, channel: r.PathValue("id"), tx: tx}
-	result, err := p.report(ctx, windowName, retention.Days, cooldowns)
+	if channelID == "" {
+		channels, err = healthChannels(ctx, tx, "", now.UnixMilli())
+		if httpapi.ChannelReadError(w, err) {
+			return
+		}
+	}
+	p := window{from: now.UnixMilli() - rangeSpec.duration, to: now.UnixMilli(), channel: channelID, tx: tx, cooldownHistory: history}
+	result, err := p.report(ctx, windowName, retention.Days, channels, cooldowns, blocks)
 	if httpapi.ChannelReadError(w, err) {
 		return
 	}

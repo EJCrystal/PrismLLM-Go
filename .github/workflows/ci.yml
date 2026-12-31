@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Test Go and PostgreSQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+        ports:
+          - 5432/tcp
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+        env:
+          PRISM_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+          DURABLE_WRITE_DIRECTORY: ${{ runner.temp }}/compensation
+      - run: go build ./cmd/prismllm
+
+  frontend:
+    name: Test and build frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - run: npm run build
+
+  monitoring:
+    name: Validate monitoring and workflow
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker compose -f monitoring/docker-compose.yml config --quiet
+      - name: Validate Prometheus configuration and alert rules
+        run: |
+          promtool() {
+            docker run --rm \
+              -v "$GITHUB_WORKSPACE/monitoring/prometheus:/etc/prometheus:ro" \
+              --entrypoint /bin/promtool prom/prometheus:v3.7.2 "$@"
+          }
+          promtool check config /etc/prometheus/prometheus.yml
+          promtool check rules /etc/prometheus/alerts.yml
+          promtool test rules /etc/prometheus/alerts.test.yml
+      - name: Validate workflow
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo \
+            rhysd/actionlint:1.7.7 .github/workflows/ci.yml

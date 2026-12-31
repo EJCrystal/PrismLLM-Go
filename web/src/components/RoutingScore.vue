@@ -27,6 +27,7 @@ const sampledTime = (value: number) => new Date(value).toLocaleTimeString('zh-CN
       <span v-if="!score.applied" class="routing-score-hint">未参与排序</span>
     </summary>
     <div v-if="expanded" class="routing-score-detail">
+      <p v-if="score.preferredRank != null" class="routing-score-note">首选顺位第 {{ score.preferredRank }} 位，同一顺位内按加权分排序。</p>
       <p class="routing-score-caption">{{ decision ? '固定为请求调度时的分数，不随刷新改变。' : '按当前负载与指标重新采样；仅供比较。' }}</p>
       <p v-if="score.phase === 'cooldown_fallback'" class="routing-score-note">按完整候选池计算；兜底仅尝试因冷却跳过的候选。</p>
       <p v-if="!decision" class="routing-score-note">采用管理员全局候选池、最近请求的协议与流式类型；具体调用方的授权范围可能更小。</p>

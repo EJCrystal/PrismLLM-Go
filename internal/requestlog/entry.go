@@ -18,10 +18,10 @@ import (
 type Entry struct {
 	RequestID, TraceID, ClientKeyID, ClientKeyName, ClientIP, ClientUserAgent   string
 	Alias, ChannelID, ChannelName, ChannelKeyID, ChannelKeyName                 string
-	UpstreamModel, Protocol, UpstreamProtocol, ReasoningEffort                  string
+	UpstreamModel, Protocol, UpstreamProtocol, ReasoningEffort, ReasoningMode   string
 	ErrorCode, FailureStage, ErrorMessage, UpstreamErrorCode, UpstreamErrorBody string
 	Usage                                                                       protocol.Usage
-	UsageKnown, Stream                                                          bool
+	UsageKnown, Stream, PartialCost                                             bool
 	StatusCode                                                                  int
 	FirstTokenMs, TotalMs, CreatedAt                                            int64
 	Body                                                                        []byte
@@ -80,7 +80,9 @@ func (s *Service) Prepare(ctx context.Context, l *Entry) {
 			a.FailoverFromIndex = n - 1
 		}
 	}
-	if l.Price != nil {
+	if cost, partial, observed := TotalAttemptCost(l.Attempts); observed {
+		l.Cost, l.PartialCost = cost, partial
+	} else if l.Price != nil {
 		l.Cost = l.Price.Charge(*l)
 	}
 	if l.Body == nil {
@@ -103,12 +105,11 @@ func (s *Service) Prepare(ctx context.Context, l *Entry) {
 
 // Insert writes the request, captured body and attempts in the caller’s transaction.
 func (l Entry) Insert(ctx context.Context, tx *sql.Tx) (int64, error) {
-	var tokens [6]any
-	u := l.Usage
-	if l.UsageKnown {
-		tokens = [6]any{u.Input, u.Output, u.Cached, u.CacheWrite, u.Reasoning, u.Total}
-	}
+	u, fields := l.Usage, l.usageFields()
 	rate := Price{Mode: "token", Tiers: []priceTier{}}
+	if l.Cost != "" {
+		rate.Currency = "USD"
+	}
 	if l.Price != nil && l.Cost != "" {
 		rate = *l.Price
 		switch rate.Mode {
@@ -149,20 +150,22 @@ func (l Entry) Insert(ctx context.Context, tx *sql.Tx) (int64, error) {
         reasoning_effort,usage_known,cost_amount,cost_currency,input_price_per_million,output_price_per_million,
         cached_input_price_per_million,cached_input_write_price_per_million,pricing_mode,per_request_price,price_tiers_json,
         error_code,failure_stage,error_message,upstream_error_code,upstream_error_body,created_at,
-        upstream_attempts,attempts_json,request_body_size_bytes,request_body_captured,request_body_truncated,health_indexed
+        upstream_attempts,attempts_json,request_body_size_bytes,request_body_captured,request_body_truncated,reasoning_mode,partial_cost,health_indexed
     ) values (
         $1,$2,$3,$4,$5,$6, $7,$8,$9,$10,$11,$12, $13,$14,$15,$16,$17,$18,
         $19,$20,$21,$22,$23,$24, $25,$26,$27,$28,$29,$30, $31,$32,$33,$34,$35,
-        $36,$37,$38,$39,$40,$41, $42,$43,$44,$45,$46,true
+        $36,$37,$38,$39,$40,$41, $42,$43,$44,$45,$46,$47,$48,true
     ) returning id`,
 		Clip(l.RequestID, 64), store.Nullable(Clip(l.TraceID, 32)), store.Nullable(l.ClientKeyID), store.Nullable(l.ClientKeyName), store.Nullable(Clip(l.ClientIP, 64)), store.Nullable(Clip(l.ClientUserAgent, 300)),
 		Clip(l.Alias, 100), store.Nullable(l.ChannelID), store.Nullable(l.ChannelName), store.Nullable(l.ChannelKeyID), store.Nullable(l.ChannelKeyName), store.Nullable(Clip(l.UpstreamModel, 200)),
 		l.Protocol, store.Nullable(l.UpstreamProtocol), l.Stream, l.StatusCode, store.Nullable(l.FirstTokenMs), l.TotalMs,
-		tokens[0], tokens[1], tokens[2], tokens[3], tokens[4], tokens[5],
+		tokenValue(fields, protocol.UsageInput, u.Input), tokenValue(fields, protocol.UsageOutput, u.Output),
+		tokenValue(fields, protocol.UsageCached, u.Cached), tokenValue(fields, protocol.UsageCacheWrite, u.CacheWrite),
+		tokenValue(fields, protocol.UsageReasoning, u.Reasoning), tokenValue(fields, protocol.UsageTotal, u.Total),
 		store.Nullable(Clip(l.ReasoningEffort, 40)), l.UsageKnown, store.Nullable(l.Cost), store.Nullable(rate.Currency), store.Nullable(rate.Input), store.Nullable(rate.Output),
 		rate.Cached, rate.Write, rate.Mode, rate.PerRequest, string(tiers),
 		store.Nullable(Clip(l.ErrorCode, 100)), store.Nullable(Clip(l.FailureStage, 20)), store.Nullable(l.ErrorMessage), store.Nullable(Clip(l.UpstreamErrorCode, 200)), store.Nullable(l.UpstreamErrorBody), l.CreatedAt,
-		n, string(attempts), l.BodySize, l.Body != nil, l.Truncated).Scan(&id)
+		n, string(attempts), l.BodySize, l.Body != nil, l.Truncated, store.Nullable(Clip(l.ReasoningMode, 24)), l.PartialCost).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
@@ -176,5 +179,5 @@ func (l Entry) Insert(ctx context.Context, tx *sql.Tx) (int64, error) {
 			return 0, err
 		}
 	}
-	return id, IndexAttempts(ctx, tx, id, l.CreatedAt, l.Stream, tokens[1], l.Attempts)
+	return id, IndexAttempts(ctx, tx, id, l.CreatedAt, l.Stream, tokenValue(fields, protocol.UsageOutput, u.Output), l.Attempts)
 }

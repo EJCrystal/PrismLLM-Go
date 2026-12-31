@@ -7,6 +7,7 @@ import (
 
 	"github.com/EJCrystal/PrismLLM-Go/internal/credential"
 	"github.com/EJCrystal/PrismLLM-Go/internal/health"
+	"github.com/EJCrystal/PrismLLM-Go/internal/metrics"
 )
 
 type fields = map[string]any
@@ -17,7 +18,10 @@ type Service struct {
 	vault        *credential.Vault
 	recentHealth func(context.Context) (map[string]health.Snapshot, error)
 	queue        queue
+	metrics      *metrics.Registry
 }
+
+func (s *Service) SetMetrics(m *metrics.Registry) { s.metrics = m }
 
 func New(db *sql.DB, vault *credential.Vault, recentHealth func(context.Context) (map[string]health.Snapshot, error)) *Service {
 	return &Service{

@@ -3,9 +3,14 @@ import assert from 'node:assert/strict'
 import { usageChartBucketRange } from '../src/utils/usageChart'
 import {
   usageCostAmount,
+  trendCost,
+  invoiceDifference,
+  costPerMillion,
+  compareChannelCosts,
   formatUsageCost,
   usageErrorRate,
   usageErrorDistribution,
+  knownCostShare,
   buildTrendSegments,
   usageDeltaTone,
   usageReportPresetRange,
@@ -17,6 +22,20 @@ import {
 } from '../src/utils/usageReport'
 
 describe('usageReport: 用量报表展示', () => {
+  it('缺价、缺用量和未路由的记录不参与渠道估算，保留真实零价', () => {
+    const row = { id: 'a', costUsd: '1.5', totalTokens: 500000, costCoverageComplete: true }
+    const free = { ...row, id: 'b', costUsd: '0' }
+    assert.equal(costPerMillion(row), 3)
+    assert.equal(costPerMillion(free), 0)
+    for (const invalid of [{ costUsd: null }, { costUsd: ' ' }, { costUsd: 'NaN' }, { costUsd: '-1' }, { totalTokens: 0 }, { totalTokens: Infinity }, { costCoverageComplete: false }, { costCoverageComplete: undefined }]) {
+      assert.equal(costPerMillion({ ...row, ...invalid }), null)
+    }
+    assert.equal(compareChannelCosts([row, { ...free, id: '__unrouted__' }]), null)
+    assert.deepEqual(compareChannelCosts([row, free, { ...row, id: 'c', costCoverageComplete: false }]), {
+      count: 2, lowest: { row: free, rate: 0 }, difference: 1.5,
+    })
+  })
+
   it('费用显示保留可读精度，微额费用不被舍入为免费', () => {
     assert.equal(formatUsageCost('387.92887372'), '$387.93')
     assert.equal(formatUsageCost('0.01234567'), '$0.0123')
@@ -25,6 +44,15 @@ describe('usageReport: 用量报表展示', () => {
     assert.equal(formatUsageCost(null), '—')
     assert.equal(formatUsageCost(undefined), '—')
     assert.equal(formatUsageCost('invalid'), '—')
+  })
+
+  it('按已知费用计算占比，不对零费用或未知分母编造比例', () => {
+    assert.equal(knownCostShare('0.25', '0.5'), '50.0%')
+    assert.equal(knownCostShare('0.00001', '1'), '<0.1%')
+    assert.equal(knownCostShare('0', '1'), '0.0%')
+    assert.equal(knownCostShare(null, '1'), '—')
+    assert.equal(knownCostShare('1', null), '—')
+    assert.equal(knownCostShare('1', '0'), '—')
   })
 
   it('无请求桶没有错误率，有请求且无错误才是 0%', () => {
@@ -112,6 +140,17 @@ describe('usageReport: 用量报表展示', () => {
     const exactLocal = toDatetimeLocalValue(exactTimestamp, true)
     assert.equal(exactLocal, '2026-10-29T09:05:31.123')
     assert.equal(fromDatetimeLocalValue(exactLocal), exactTimestamp)
+  })
+
+  it('固定 UTC 偏移时间区间在选择器、自然日与查询时间戳间保持一致', () => {
+    const midnight = Date.UTC(2026, 0, 1) - 8 * 3_600_000
+    const now = midnight + 12 * 3_600_000
+    assert.deepEqual(usageReportPresetRange('today', now, 480), { from: midnight, to: now })
+    assert.deepEqual(usageReportPresetRange('yesterday', now, 480), { from: midnight - 86_400_000, to: midnight - 1 })
+    const time = midnight + 9 * 3_600_000 + 5 * 60_000 + 31_000
+    const localInput = toDatetimeLocalValue(time, true, 480)
+    assert.equal(localInput, '2026-01-01T09:05:31')
+    assert.equal(fromDatetimeLocalValue(localInput, 480), time)
   })
 
   it('趋势钻取保留报表范围与桶范围交集的精确时间戳', () => {
@@ -365,4 +404,14 @@ describe('usageReport: 增强报表数据', () => {
   it('时区偏移按浏览器约定返回分钟数', () => {
     assert.equal(reportTimezoneOffset(new Date('2026-01-01T00:00:00Z')), -new Date('2026-01-01T00:00:00Z').getTimezoneOffset())
   })
+})
+
+it('leaves unknown and partially priced buckets disconnected and reconciles exact decimals', () => {
+  assert.equal(trendCost({ costUsd: '0' }), 0)
+  assert.equal(trendCost({ costUsd: null }), null)
+  assert.equal(trendCost({ costUsd: '0.4', missingCosts: 1 }), null)
+  assert.equal(invoiceDifference('1234567890.00000001', '1234567890'), '0.00000001')
+  assert.equal(invoiceDifference('0.1', '0.3'), '-0.20000000')
+  assert.equal(invoiceDifference('1', null), null)
+  assert.equal(invoiceDifference('1e5', '2'), null)
 })

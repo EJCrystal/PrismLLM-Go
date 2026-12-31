@@ -18,6 +18,7 @@ func (s *Server) registerChannels(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/api/channels", s.listChannels)
 	mux.HandleFunc("POST /admin/api/channels", s.saveChannel)
 	mux.HandleFunc("PUT /admin/api/channels/{id}", s.saveChannel)
+	mux.HandleFunc("PUT /admin/api/channels/{id}/enabled", s.setChannelEnabled)
 	mux.HandleFunc("DELETE /admin/api/channels/{id}", s.deleteChannel)
 	mux.HandleFunc("GET /admin/api/channels/{id}/key-disable-policy", s.channelPolicy)
 	mux.HandleFunc("PUT /admin/api/channels/{id}/key-disable-policy", s.channelPolicy)

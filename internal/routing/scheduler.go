@@ -107,7 +107,7 @@ func (rt *Router) Schedule(pool []Candidate, proto string, stream bool, affinity
 		latency := g.latency / float64(g.n)
 		c.score = (success + latency + g.load) * float64(c.Policy.Weight) / 100
 		phase := "regular"
-		if c.Cooldown.Until > now {
+		if c.Cooldown.Blocked(now) {
 			phase = "cooldown_fallback"
 		}
 		c.breakdown = fields{
@@ -115,6 +115,10 @@ func (rt *Router) Schedule(pool []Candidate, proto string, stream bool, affinity
 			"samples": g.samples, "liveSamples": g.live, "successSource": g.successSource,
 			"latencySource": g.latencySource, "groupSize": g.n, "applied": len(groups) > 1,
 			"sampledAt": now, "stream": stream, "protocol": proto, "phase": phase,
+			"routeWeight": c.Policy.Weight, "quality": success + latency + g.load,
+		}
+		if c.rank > 0 && c.rank < unpreferredRank {
+			c.breakdown["preferredRank"] = c.rank
 		}
 	}
 	bound := rt.bindings[affinity]
@@ -126,8 +130,11 @@ func (rt *Router) Schedule(pool []Candidate, proto string, stream bool, affinity
 	}
 	// Cache affinity only breaks score ties within one preference tier.
 	slices.SortStableFunc(pool, func(a, b Candidate) int {
-		if (a.Cooldown.Until > now) != (b.Cooldown.Until > now) {
-			return cmp.Compare(a.Cooldown.Until, b.Cooldown.Until)
+		if a.Cooldown.Blocked(now) != b.Cooldown.Blocked(now) {
+			if a.Cooldown.Blocked(now) {
+				return 1
+			}
+			return -1
 		}
 		if a.rank != b.rank {
 			return cmp.Compare(a.rank, b.rank)

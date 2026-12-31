@@ -19,6 +19,9 @@ type requestState struct {
 	actor, action, token string
 	details              any
 	status               int
+	skipAudit            bool
+	auditCommitted       bool
+	admin                *Service
 }
 
 func stateFrom(r *http.Request) *requestState {
@@ -29,7 +32,7 @@ func stateFrom(r *http.Request) *requestState {
 // Auth verifies the session and protects writes with CSRF checks and auditing.
 func (s *Service) Auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
-		state := &requestState{status: http.StatusOK, action: "admin.write"}
+		state := &requestState{status: http.StatusOK, action: "admin.write", admin: s}
 		w := &auditWriter{ResponseWriter: out, state: state}
 		r = r.WithContext(context.WithValue(r.Context(), stateKey{}, state))
 		w.Header().Set("Cache-Control", "no-store")

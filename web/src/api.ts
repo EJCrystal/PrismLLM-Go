@@ -1,16 +1,7 @@
 import { ApiError } from './types/api'
 import type {
-  RedactionPreview,
-  RedactionPreviewRequest,
-  RedactionRequest,
-  RedactionSettings,
-  RedactionStats,
-  RedactionValue,
-  UpdateRedactionSettingsRequest,
   RequestLogPageOptions,
   RequestLogFilterOptions,
-  RedactionBodyComparison,
-  RedactionHitComparison,
   AdminAuditLog,
   AuditLogPageOptions,
   ApiErrorBody,
@@ -78,8 +69,6 @@ import type {
   NotificationTargetRequest,
   NotificationTargetResponse,
   NotificationTestResponse,
-  WebSearchSettings,
-  WebSearchSettingsRequest,
   PageOptions,
   ProtocolProbeResponse,
   RequestLog,
@@ -226,6 +215,7 @@ export const api = {
     request<ModelRouteDetail>('/model-routes/credential-policy', { method: 'PUT', body: JSON.stringify(payload) }),
   getRoutingLive: (options: RequestOptions = {}) => request<RoutingLiveSnapshot>('/routing/live', options),
 
+  getReadiness: (options: RequestOptions = {}) => request<{ status: 'READY' | 'SHUTTING_DOWN' | 'DATABASE_UNAVAILABLE' | 'STORAGE_UNAVAILABLE' }>('/readiness', options),
   listChannels: () => requestList<Channel>('/channels'),
   getOccupancy: (options: RequestOptions = {}) => request<RuntimeOccupancy>('/occupancy', options),
   getChannelHealth: (window: HealthWindow = '24h', options: RequestOptions = {}) => request<ChannelHealthReport>('/channel-health?' + new URLSearchParams({ window }), options, 2),
@@ -243,6 +233,8 @@ export const api = {
   createChannel: (payload: ChannelRequest) => request<Channel>('/channels', { method: 'POST', body: JSON.stringify(payload) }),
   updateChannel: (id: string, payload: ChannelRequest) =>
     request<Channel>(`/channels/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  updateChannelEnabled: (id: string, payload: { enabled: boolean; expectedModelMappingRevision: number }) =>
+    request<Channel>(`/channels/${encodeURIComponent(id)}/enabled`, { method: 'PUT', body: JSON.stringify(payload) }),
   deleteChannel: (id: string) => request<null>(`/channels/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   listChannelModels: (id: string) => request<ChannelModelsResponse>(`/channels/${encodeURIComponent(id)}/models`),
   discoverChannelModels: (payload: ModelDiscoveryRequest) =>
@@ -256,6 +248,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ model, keyId }),
     }),
+  responseConnections: () => request<{
+    limit: number; perKeyLimit: number
+    sessions: Array<{ id: string; clientKeyId: string; channel: string | null; turns: number; ageMs: number; active: boolean }>
+  }>('/responses-connections'),
+  disconnectResponse: (id: string) => request<void>('/responses-connections/' + encodeURIComponent(id), { method: 'DELETE' }),
+  routePreview: (id: string, model: string, protocol: string, transport = 'http') =>
+    request<{ model: string; candidates: string[]; excluded?: string[]; reason: string | null }>('/client-keys/' + encodeURIComponent(id) + '/route-preview?' + new URLSearchParams({ model, protocol, ...(transport === 'http' ? {} : { transport }) })),
   testChannelModel: (id: string, payload: ChannelModelTestRequest) =>
     request<ChannelModelTestResult>(`/channels/${encodeURIComponent(id)}/model-test`, {
       method: 'POST',
@@ -339,9 +338,6 @@ export const api = {
     if (targetId) params.set('targetId', targetId)
     return request<NotificationDeliveryPage>('/notification-deliveries?' + params, options)
   },
-  getWebSearchSettings: () => request<WebSearchSettings>('/web-search-settings'),
-  updateWebSearchSettings: (payload: WebSearchSettingsRequest) =>
-    request<WebSearchSettings>('/web-search-settings', { method: 'PUT', body: JSON.stringify(payload) }),
   listEgressProxies: (bindings = false) => requestList<EgressPoolEntry>(bindings ? '/egress-proxies?bindings=true' : '/egress-proxies'),
   saveEgressProxy: (payload: ChannelEgressProxyRequest) =>
     request<EgressPoolEntry>(payload.id ? '/egress-proxies/' + encodeURIComponent(payload.id) : '/egress-proxies', {
@@ -417,119 +413,18 @@ export const api = {
     return request<RequestLogFilterOptions>('/request-logs/filter-options?' + params)
   },
   getRequestLogBody: (id: number) => request<{ body: string }>('/request-logs/' + id + '/body'),
-  getRequestLogRedactionComparison: (id: number) => request<RedactionBodyComparison>('/request-logs/' + id + '/redaction-comparison'),
-  getUsageReport: ({ from, to, clientKeyId = null, channelId = null, model = null, protocol = null, timezoneOffsetMinutes = 0 }: UsageReportQuery, options: RequestOptions = {}) => {
+  getUsageReport: ({ from, to, clientKeyId = null, channelId = null, model = null, protocol = null, timezoneOffsetMinutes = 0, summaryOnly = false }: UsageReportQuery, options: RequestOptions = {}) => {
     const params = new URLSearchParams({ from: String(from), to: String(to) })
     if (clientKeyId) params.set('clientKeyId', clientKeyId)
     if (channelId) params.set('channelId', channelId)
     if (model) params.set('model', model)
     if (protocol) params.set('protocol', protocol)
     if (timezoneOffsetMinutes) params.set('timezoneOffsetMinutes', String(timezoneOffsetMinutes))
+    if (summaryOnly) params.set('summaryOnly', 'true')
     return request<UsageReport>(`/usage-report?${params}`, options)
   },
   getRetentionPolicy: () => request<RetentionPolicy>('/request-log-retention'),
   updateRetentionPolicy: (payload: UpdateRetentionPolicy) =>
     request<RetentionPolicy>('/request-log-retention', { method: 'PUT', body: JSON.stringify(payload) }),
   cleanupRequestLogs: () => request<CleanupResult>('/request-log-retention/cleanup', { method: 'POST' }),
-  getRedactionSettings: () => request<RedactionSettings>('/redaction/settings'),
-  updateRedactionSettings: (payload: UpdateRedactionSettingsRequest) =>
-    request<RedactionSettings>('/redaction/settings', { method: 'PUT', body: JSON.stringify(payload) }),
-  previewRedaction: (payload: RedactionPreviewRequest, options: RequestOptions = {}) =>
-    request<RedactionPreview>('/redaction/preview', { method: 'POST', body: JSON.stringify(payload), ...options }),
-  getRedactionStats: (days: number, timezoneOffsetMinutes = 0, timezone?: string, options: RequestOptions = {}) => {
-    const params = new URLSearchParams({
-      days: String(days),
-      timezoneOffsetMinutes: String(timezoneOffsetMinutes),
-    })
-    if (timezone) params.set('timezone', timezone)
-    return request<RedactionStats>('/redaction/stats?' + params, options)
-  },
-  listRedactionRequests: ({
-    days = 7,
-    limit = 100,
-    beforeId,
-    beforeCreatedAt,
-    model = '',
-    clientKeyId = '',
-    kind = '',
-    protocol = '',
-    action = '',
-    blocked,
-    unrecoveredOnly = false,
-    from,
-    to,
-    timezoneOffsetMinutes,
-    timezone,
-    q = '',
-  }: {
-    days?: number
-    limit?: number
-    beforeId?: number
-    beforeCreatedAt?: number
-    model?: string
-    clientKeyId?: string
-    kind?: string
-    protocol?: string
-    action?: string
-    blocked?: boolean
-    unrecoveredOnly?: boolean
-    from?: number
-    to?: number
-    timezoneOffsetMinutes?: number
-    timezone?: string
-    q?: string
-  } = {}, options: RequestOptions = {}) => {
-    const params = new URLSearchParams({ days: String(days), limit: String(limit) })
-    if (beforeId != null) params.set('beforeId', String(beforeId))
-    if (beforeCreatedAt != null) params.set('beforeCreatedAt', String(beforeCreatedAt))
-    if (model) params.set('model', model)
-    if (clientKeyId) params.set('clientKeyId', clientKeyId)
-    if (kind) params.set('kind', kind)
-    if (protocol) params.set('protocol', protocol)
-    if (action) params.set('action', action)
-    if (typeof blocked === 'boolean') params.set('blocked', String(blocked))
-    if (unrecoveredOnly) params.set('unrecoveredOnly', 'true')
-    if (from != null) params.set('from', String(from))
-    if (to != null) params.set('to', String(to))
-    if (timezoneOffsetMinutes != null) params.set('timezoneOffsetMinutes', String(timezoneOffsetMinutes))
-    if (timezone) params.set('timezone', timezone)
-    if (q.trim()) params.set('q', q.trim())
-    return requestList<RedactionRequest>('/redaction/requests?' + params, options)
-  },
-  getRedactionRequestComparison: (id: number) => request<RedactionBodyComparison>('/redaction/requests/' + id + '/comparison'),
-  getRedactionHitComparison: (id: number, placeholder: string) => {
-    const params = new URLSearchParams({ placeholder })
-    return request<RedactionHitComparison>('/redaction/requests/' + id + '/hit-comparison?' + params)
-  },
-  listRedactionValues: ({
-    days = 7,
-    limit = 100,
-    offset = 0,
-    kind = '',
-    sort = '',
-    unrecoveredOnly = false,
-    timezoneOffsetMinutes,
-    timezone,
-    q = '',
-  }: {
-    days?: number
-    limit?: number
-    offset?: number
-    kind?: string
-    sort?: string
-    unrecoveredOnly?: boolean
-    timezoneOffsetMinutes?: number
-    timezone?: string
-    q?: string
-  } = {}, options: RequestOptions = {}) => {
-    const params = new URLSearchParams({ days: String(days), limit: String(limit) })
-    if (offset > 0) params.set('offset', String(offset))
-    if (kind) params.set('kind', kind)
-    if (sort) params.set('sort', sort)
-    if (unrecoveredOnly) params.set('unrecoveredOnly', 'true')
-    if (timezoneOffsetMinutes != null) params.set('timezoneOffsetMinutes', String(timezoneOffsetMinutes))
-    if (timezone) params.set('timezone', timezone)
-    if (q.trim()) params.set('q', q.trim())
-    return requestList<RedactionValue>('/redaction/values?' + params, options)
-  },
 }

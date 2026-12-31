@@ -25,9 +25,67 @@ func TestNativeChatStream(t *testing.T) {
 		if output.String() != input {
 			t.Fatalf("forwarded %q, want %q", output.String(), input)
 		}
-		if usage != (Usage{Input: 7, Output: 3, Total: 10}) {
+		if usage != (Usage{Input: 7, Output: 3, Total: 10, Fields: UsageInput | UsageOutput}) {
 			t.Fatalf("late usage frame: %+v", usage)
 		}
+	}
+}
+
+func TestResponsesStreamInfersSSEBoundary(t *testing.T) {
+	const setup = "event: response.completed\r\ndata: {\"type\":\"response.created\"}\r\n"
+	const token = "event: response.output_text.delta\r\ndata: {\"delta\":\"hello\"}\r\n  \r\n"
+	const terminal = "event: response.completed\r\ndata: {\"response\":{\"status\":\"completed\",\"usage\":{\"output_tokens\":4}}}"
+	const input = ": heartbeat\r\n\r\n" + setup + token + "\r\n" + terminal
+	const expected = ": heartbeat\r\n\r\n" + setup + "\r\n" + token + "\r\n" + terminal
+	var output strings.Builder
+	var firstTokenAt string
+	observation := StreamObservation{FirstToken: func() {
+		if firstTokenAt == "" {
+			firstTokenAt = output.String()
+		}
+	}}
+	usage, err := (Converter{}).ObserveStream(t.Context(), Responses, Responses, "alias", strings.NewReader(input), func(chunk []byte) error {
+		output.Write(chunk)
+		return nil
+	}, &observation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output.String() != expected {
+		t.Fatalf("forwarded %q, want %q", output.String(), expected)
+	}
+	if !strings.HasSuffix(firstTokenAt, token+"\r\n") {
+		t.Fatalf("first token reported at %q", firstTokenAt)
+	}
+	if !observation.Responses.Terminal || !observation.UsageKnown || usage.Output != 4 {
+		t.Fatalf("terminal = %+v, usage = %+v", observation.Responses, usage)
+	}
+}
+
+func TestChatStreamErrorCapturesTailUsage(t *testing.T) {
+	const start = "data: {\"choices\":[{\"delta\":{\"content\":\"start\"}}]}\n\n"
+	const failure = "data: {\"error\":{\"message\":\"original\"}}\n"
+	const tail = "data: {\"error\":{\"message\":\"ignored\"},\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":0}}\n\ndata: [DONE]\n\n"
+	for _, to := range []string{Chat, Responses} {
+		t.Run(to, func(t *testing.T) {
+			var output strings.Builder
+			stopped := false
+			observation := StreamObservation{BeginChatTail: func() func() { return func() { stopped = true } }}
+			usage, err := (Converter{}).ObserveStream(t.Context(), Chat, to, "alias", strings.NewReader(start+failure+tail), func(chunk []byte) error {
+				output.Write(chunk)
+				return nil
+			}, &observation)
+			var streamError *StreamError
+			if !errors.As(err, &streamError) || streamError.Code != "chat_failed" || streamError.Message != "original" {
+				t.Fatalf("failure = %v", err)
+			}
+			if !stopped || !observation.UsageKnown || usage != (Usage{Input: 3, Total: 3, Fields: UsageInput | UsageOutput}) {
+				t.Fatalf("tail cleanup = %t, usage known = %t, usage = %+v", stopped, observation.UsageKnown, usage)
+			}
+			if !strings.Contains(output.String(), "original") || strings.Contains(output.String(), "ignored") {
+				t.Fatalf("forwarded %q", output.String())
+			}
+		})
 	}
 }
 
@@ -85,7 +143,7 @@ data: {"type":"message_stop"}
 
 `
 	events, usage := translatedEvents(t, Converter{}, Messages, Responses, input)
-	want := Usage{Input: 9, Output: 6, Cached: 2, CacheWrite: 3, Total: 15}
+	want := Usage{Input: 9, Output: 6, Cached: 2, CacheWrite: 3, Total: 15, Fields: UsageInput | UsageOutput | UsageCached | UsageCacheWrite}
 	if usage != want {
 		t.Fatalf("cumulative usage = %+v, want %+v", usage, want)
 	}
@@ -104,7 +162,8 @@ data: {"type":"message_stop"}
 	if last["type"] != "response.completed" || call["name"] != "clock" || call["call_id"] != "call_1" || call["arguments"] != args.String() || args.String() != `{"city":"Paris"}` {
 		t.Fatalf("arguments = %q, response = %v", args.String(), response)
 	}
-	if got := (usageFields{}).read(Responses, last); got != want {
+	want.Fields |= UsageTotal // The translated response publishes the computed total.
+	if got := ParseUsage(Responses, last); got != want {
 		t.Fatalf("usage in completed response = %+v, want %+v", got, want)
 	}
 }
@@ -159,12 +218,12 @@ func TestGeminiToolUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Usage{Input: 8, Cached: 3, Output: 6, Reasoning: 2, Total: 14}
+	want := Usage{Input: 8, Cached: 3, Output: 6, Reasoning: 2, Total: 14, Fields: UsageInput | UsageOutput | UsageCached | UsageReasoning | UsageTotal}
 	event, err := decode(result)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if usage != want || (usageFields{}).read(Chat, event) != want {
+	if usage != want || ParseUsage(Chat, event) != want {
 		t.Fatalf("usage = %+v, chat output = %s", usage, result)
 	}
 	choice := firstObject(event["choices"])

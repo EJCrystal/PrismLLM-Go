@@ -93,7 +93,7 @@ describe('channel health display', () => {
   })
 
   it('provides symbols and labels independent of colour in all windows', () => {
-    assert.deepEqual(HEALTH_WINDOWS.map(row => row.id), ['24h', '7d', '15d', '30d'])
+    assert.deepEqual(HEALTH_WINDOWS.map(row => row.id), ['15m', '1h', '6h', '24h', '7d', '15d', '30d'])
     for (const state of ['HEALTHY', 'WARNING', 'CRITICAL', 'UNKNOWN', 'DISABLED', 'NO_CREDENTIALS']) {
       assert.ok(healthSymbol(state))
       assert.ok(HEALTH_LABELS[state])

@@ -22,6 +22,13 @@ type Lease struct {
 	Reason           string
 }
 
+// Charge preserves the usage incurred under one upstream lease for idempotent settlement.
+type Charge struct {
+	Lease  Lease
+	Tokens int64
+	Cost   string
+}
+
 func (l Lease) ledger() (table, column string) {
 	if l.Channel {
 		return "channel_key_daily_usage", "channel_key_id"

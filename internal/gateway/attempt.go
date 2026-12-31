@@ -2,16 +2,18 @@ package gateway
 
 import (
 	"context"
-	"encoding/json"
 	"log"
 	"net/http"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/EJCrystal/PrismLLM-Go/internal/config"
+	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
 	"github.com/EJCrystal/PrismLLM-Go/internal/protocol"
 	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
 	"github.com/EJCrystal/PrismLLM-Go/internal/routing"
+	"github.com/EJCrystal/PrismLLM-Go/internal/usage"
 )
 
 func (t *proxyTurn) candidates(ctx context.Context) ([]routing.Candidate, *proxyFailure) {
@@ -31,9 +33,9 @@ func (t *proxyTurn) candidates(ctx context.Context) ([]routing.Candidate, *proxy
 		return nil, failure(404, "model_not_found", "模型不存在或没有可用渠道")
 	}
 	var pool []routing.Candidate
-	var allowed, supported, conflict, wsRejected bool
+	var allowed, supported, wsRejected bool
 	for _, c := range route.Pool {
-		if !client.AllowsRoute(c.Channel.ID, c.Key.ID) {
+		if !client.AllowsRoute(c.Channel.ID, c.Key.ID, c.Channel.RequestPassthrough) {
 			continue
 		}
 		allowed = true
@@ -46,10 +48,6 @@ func (t *proxyTurn) candidates(ctx context.Context) ([]routing.Candidate, *proxy
 		}
 		if t.ws != nil && !t.ws.eligible(c) {
 			wsRejected = true
-			continue
-		}
-		if c.Channel.RequestPassthrough && t.mask.Masked {
-			conflict = true
 			continue
 		}
 		c.Target = l.Protocol
@@ -70,8 +68,6 @@ func (t *proxyTurn) candidates(ctx context.Context) ([]routing.Candidate, *proxy
 		return nil, failure(403, "route_access_denied", "调用方密钥无权使用此模型的渠道或密钥")
 	case !supported && allowed:
 		return nil, failure(400, "protocol_not_supported", "此模型没有支持当前协议的渠道")
-	case conflict:
-		return nil, failure(400, "passthrough_redaction_conflict", "请求命中脱敏规则，无法原样透传")
 	case t.ws != nil && t.ws.upstream != nil:
 		return nil, failure(400, "websocket_route_changed", "当前连接的模型、渠道或凭据已不可用，请重新连接")
 	case wsRejected:
@@ -83,56 +79,135 @@ func (t *proxyTurn) candidates(ctx context.Context) ([]routing.Candidate, *proxy
 
 func (t *proxyTurn) route(ctx context.Context, pool []routing.Candidate) *proxyFailure {
 	s, l := t.server, &t.log
-	cooling, err := routing.Cooldowns(ctx, s.db)
-	if err != nil {
-		return storageFailure(err)
-	}
-	s.routing.Schedule(pool, l.Protocol, l.Stream, t.affinity, cooling, true)
-	t.trace = s.routing.StartTrace(pool, l)
-	budget := max(1, config.Int("MAX_ATTEMPTS", 2))
-	var last *proxyFailure
+	cooling := s.routing.Cooldowns()
+	now := time.Now().UnixMilli()
+	blocked := make(map[string]bool)
+	regular := make([]routing.Candidate, 0, len(pool))
 	for _, c := range pool {
-		if ctx.Err() != nil {
-			return t.interruption(ctx)
-		}
-		a := requestlog.Attempt{ChannelID: c.Channel.ID, ChannelName: c.Channel.Name, ChannelKeyID: c.Key.ID, ChannelKeyName: c.Key.Name, UpstreamModel: c.Upstream, UpstreamProtocol: c.Target}
-		if last != nil {
-			a.FailoverReason = last.code
-		}
-		f := t.attempt(ctx, c, &a)
-		l.Attempts = append(l.Attempts, a)
-		if f == nil {
-			s.routing.Remember(t.affinity, c.ID())
-			return nil
-		}
-		if a.Skipped {
-			t.trace.Attempt(c, a.SkipReason)
-			if last == nil {
-				last = f
-			}
+		cooldown, _ := routing.EffectiveCooldown(cooling, now, c.Channel.ID, c.Key.ID, c.Upstream)
+		if cooldown.Blocked(now) {
+			blocked[c.ID()] = true
 			continue
 		}
-		budget--
-		if !f.retry || budget == 0 || t.committed || t.ws != nil {
+		regular = append(regular, c)
+	}
+	if len(pool) == 1 {
+		started := time.Now()
+		if result := s.keyPolicy.WaitForSuccess(ctx, pool[0].Key.ID, config.Milliseconds("KEY_OUTCOME_WAIT_MS", 150)); result != "" {
+			s.telemetry.KeyOutcomeWait(result, time.Since(started))
+		}
+	}
+	s.routing.Schedule(pool, l.Protocol, l.Stream, t.affinity, nil, true)
+	if len(blocked) == 0 {
+		regular = pool
+	} else {
+		s.routing.Schedule(regular, l.Protocol, l.Stream, t.affinity, nil, true)
+	}
+	t.trace = s.routing.StartTrace(regular, l)
+	markCooldown := func(c routing.Candidate) {
+		s.telemetry.CooldownSkipped(c.Channel.Name)
+		t.trace.Attempt(c, "cooldown")
+	}
+	for _, c := range pool {
+		if blocked[c.ID()] {
+			markCooldown(c)
+		}
+	}
+	budget := max(1, config.Int("MAX_ATTEMPTS", 2))
+	var last, localFailure *proxyFailure
+	lastAttemptIndex := -1
+	try := func(candidates []routing.Candidate, fallback bool) (*proxyFailure, bool) {
+		for i, c := range candidates {
+			if ctx.Err() != nil {
+				return t.interruption(ctx), true
+			}
+			permit := s.routing.AcquireCooldown(c, fallback)
+			if permit == nil {
+				blocked[c.ID()] = true
+				markCooldown(c)
+				continue
+			}
+			a := requestlog.Attempt{ChannelID: c.Channel.ID, ChannelName: c.Channel.Name, ChannelKeyID: c.Key.ID, ChannelKeyName: c.Key.Name, UpstreamModel: c.Upstream, UpstreamProtocol: c.Target}
+			if last != nil {
+				a.FailoverReason = last.code
+			}
+			canFailOver := budget > 1 && (i+1 < len(candidates) || !fallback && len(blocked) > 0)
+			f := t.attempt(ctx, c, &a, permit, canFailOver)
+			l.Attempts = append(l.Attempts, a)
+			if f == nil {
+				if a.ErrorCode == "" {
+					s.routing.Remember(t.affinity, c.ID())
+				}
+				return nil, true
+			}
+			if a.Skipped {
+				t.trace.Attempt(c, a.SkipReason)
+				if localFailure == nil || f.retryAfter > 0 && (localFailure.retryAfter == 0 || f.retryAfter < localFailure.retryAfter) {
+					localFailure = f
+				}
+				continue
+			}
+			budget--
+			if !f.retry || budget == 0 || t.committed || t.ws != nil {
+				return t.replayChatError(ctx, f, len(l.Attempts)-1), true
+			}
+			last, lastAttemptIndex = f, len(l.Attempts)-1
+		}
+		return nil, false
+	}
+	if f, done := try(regular, false); done {
+		return f
+	}
+	if len(blocked) > 0 {
+		fallback := make([]routing.Candidate, 0, len(blocked))
+		for _, c := range pool {
+			if blocked[c.ID()] {
+				fallback = append(fallback, c)
+			}
+		}
+		t.trace.SetCooldownFallback(fallback)
+		if f, done := try(fallback, true); done {
 			return f
 		}
-		last = f
 	}
-	if last == nil {
-		return failure(503, "no_candidate", "没有可用的上游渠道")
+	if last != nil {
+		return t.replayChatError(ctx, last, lastAttemptIndex)
 	}
-	return last
+	if localFailure != nil {
+		return localFailure
+	}
+	return failure(503, "no_candidate", "没有可用的上游渠道")
 }
 
-func (t *proxyTurn) attempt(ctx context.Context, c routing.Candidate, a *requestlog.Attempt) *proxyFailure {
+func (t *proxyTurn) attempt(ctx context.Context, c routing.Candidate, a *requestlog.Attempt, permit *routing.CooldownPermit, canFailOver bool) *proxyFailure {
+	defer permit.Release()
 	s, l := t.server, &t.log
-	body, stream := l.Body, l.Stream
-	search := t.search != nil && c.Target == protocol.Chat
-	if search {
-		body, stream = t.search.request, false
+	readRelease := s.keyPolicy.AcquireCandidate(c.Key.ID)
+	if readRelease == nil {
+		a.Skipped, a.SkipReason = true, "key_pending_outcome"
+		return failure(503, "model_credentials_unavailable", "上游凭据状态正在更新")
 	}
-	req, f := t.prepare(ctx, c, body, stream)
+	defer readRelease()
+	if c.Key.State != "AUTO_TEMPORARY" {
+		available, err := s.keyPolicy.Available(ctx, c.Channel.ID, c.Key)
+		if err != nil {
+			if ctx.Err() != nil {
+				return t.interruption(ctx)
+			}
+			return storageFailure(err)
+		}
+		if !available {
+			a.Skipped, a.SkipReason = true, "key_disabled"
+			return failure(503, "model_credentials_unavailable", "当前凭据已不可用")
+		}
+	}
+	body, stream := l.Body, l.Stream
+	var forwarding requestlog.Forwarding
+	req, f := t.prepare(ctx, c, body, stream, &forwarding)
 	if f != nil {
+		if f.code == "protocol_conversion_unsupported" {
+			s.telemetry.ProtocolConversionFailed(l.Protocol, c.Target, "unsupported_field")
+		}
 		if f.retry {
 			a.Skipped = true
 			a.SkipReason = f.code
@@ -142,75 +217,172 @@ func (t *proxyTurn) attempt(ctx context.Context, c routing.Candidate, a *request
 	req.Header.Set("traceparent", t.traceparent)
 	price, err := s.logs.ResolvePrice(ctx, c.Channel.ID, c.Upstream, l.Alias)
 	if err != nil {
+		if ctx.Err() == nil {
+			s.telemetry.SettlementFailed("pricing")
+		}
 		return storageFailure(err)
 	}
 	release, reason, after := s.routing.Admit(c.Key.ID, c.Channel.ID, c.Upstream, c.Key.RateLimit)
 	if release == nil {
 		a.Skipped = true
 		a.SkipReason = "key_rate_limit_rpm"
+		metricReason := "requests_per_minute"
 		if reason == "concurrency_limit_exceeded" {
 			a.SkipReason = "key_rate_limit_concurrency"
+			metricReason = "concurrency"
 		}
-		return &proxyFailure{status: 429, code: "upstream_key_rate_limit_exceeded", message: "上游密钥已达到限流阈值", retryAfter: after}
+		s.telemetry.KeyRateLimitSkipped(c.Channel.Name, metricReason)
+		return &proxyFailure{status: 429, code: "upstream_key_rate_limit_exceeded", message: "上游密钥已达到限流阈值", retryAfter: time.Duration(after) * time.Second}
 	}
 	defer release()
+	if c.Key.State == "AUTO_TEMPORARY" {
+		if ctx.Err() != nil {
+			return t.interruption(ctx)
+		}
+		// A candidate can share its credential snapshot with other routes.
+		// Keep probe ownership local to this attempt.
+		key := *c.Key
+		claimCtx, cancelClaim := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		ok, err := s.keyPolicy.LeaseProbe(claimCtx, c.Channel.ID, &key)
+		cancelClaim()
+		if err != nil {
+			return storageFailure(err)
+		}
+		if !ok {
+			a.Skipped = true
+			a.SkipReason = "key_probe_busy"
+			return failure(503, "model_credentials_unavailable", "当前凭据正在探测")
+		}
+		c.Key = &key
+		defer func() {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			if err := s.keyPolicy.ReleaseProbe(cleanup, c.Channel.ID, key); err != nil {
+				log.Printf("release key probe: %v", err)
+			}
+		}()
+		if ctx.Err() != nil {
+			return t.interruption(ctx)
+		}
+	}
 	lease, err := s.usage.Reserve(ctx, c.Key.ID, true)
 	if err != nil {
 		return storageFailure(err)
 	}
 	if lease.Blocked {
 		a.Skipped = true
+		reason := map[string]string{"daily_token_quota_exceeded": "daily_tokens", "daily_cost_quota_exceeded": "daily_usd", "daily_request_quota_exceeded": "daily_requests"}[lease.Reason]
+		s.telemetry.KeyRateLimitSkipped(c.Channel.Name, reason)
 		a.SkipReason = map[string]string{"daily_token_quota_exceeded": "key_rate_limit_daily_tokens", "daily_cost_quota_exceeded": "key_rate_limit_daily_usd", "daily_request_quota_exceeded": "key_rate_limit_daily_requests"}[lease.Reason]
-		return &proxyFailure{status: 429, code: "upstream_key_rate_limit_exceeded", message: "上游密钥今日额度已用尽", retryAfter: max(1, int(time.Until(lease.ResetAt).Seconds()))}
+		return &proxyFailure{status: 429, code: "upstream_key_rate_limit_exceeded", message: "上游密钥今日额度已用尽", retryAfter: max(time.Second, time.Until(lease.ResetAt))}
 	}
-	ok, err := s.keyPolicy.LeaseProbe(ctx, c.Key)
-	if err != nil {
-		return storageFailure(err)
-	}
-	if !ok {
-		a.Skipped = true
-		a.SkipReason = "key_probe_busy"
-		return failure(503, "model_credentials_unavailable", "当前凭据正在探测")
-	}
-	t.upstreamLease = lease
 	l.ChannelID, l.ChannelName, l.ChannelKeyID, l.ChannelKeyName = c.Channel.ID, c.Channel.Name, c.Key.ID, c.Key.Name
 	l.UpstreamModel, l.UpstreamProtocol, l.Price = c.Upstream, c.Target, price
 	l.FailureStage = "upstream"
 	l.UpstreamErrorBody = ""
 	l.UpstreamErrorCode = ""
+	previousUsage := l.Usage
 	l.Usage = protocol.Usage{}
 	l.UsageKnown = false
 	l.FirstTokenMs = 0
 	t.trace.Attempt(c, "")
-	started := time.Now().UnixMilli()
+	if l.Protocol != c.Target {
+		s.telemetry.ProtocolConversion(l.Protocol, c.Target)
+	}
+	if t.priorChannel != "" {
+		s.telemetry.UpstreamRetry(t.priorChannel, c.Channel.Name, t.retryReason)
+	}
+	started := time.Now()
 	s.admin.ProvidersChanged()
+	terminal := streamTerminal{started: started, cooldown: permit}
+	modelRewritten := l.Alias != c.Upstream
+	a.Forwarding, a.ModelRewritten = &forwarding, &modelRewritten
 	switch {
 	case t.ws != nil:
-		f = t.exchange(ctx, req, c)
-	case search:
-		f = t.runSearch(ctx, req, c, a)
+		a.ForwardingMode = "websocket"
+	case c.Channel.RequestPassthrough:
+		a.ForwardingMode = "passthrough"
+	case l.Protocol != c.Target:
+		a.ForwardingMode = "conversion"
 	default:
-		f = t.forward(ctx, req, c, a)
+		a.ForwardingMode = "standard"
 	}
-	a.ElapsedMs = time.Now().UnixMilli() - started
-	if l.FirstTokenMs > 0 {
-		a.FirstTokenMs = max(1, l.FirstTokenMs+l.CreatedAt-started)
+	if t.ws != nil {
+		f = t.exchange(ctx, req, c, a, &terminal)
+	} else {
+		f = t.forward(ctx, req, c, a, &terminal, canFailOver)
 	}
+	a.ElapsedMs = time.Since(started).Milliseconds()
 	a.Committed = t.committed
-	a.StatusCode = l.StatusCode
-	retryAfter := 0
-	if f != nil {
-		a.ErrorCode, a.ErrorMessage, a.StatusCode, a.Retryable = f.code, f.message, f.status, f.retry
-		a.UpstreamErrorCode = l.UpstreamErrorCode
-		retryAfter = f.retryAfter
+	if a.StatusCode == 0 {
+		a.StatusCode = l.StatusCode
 	}
+	retryAfter := terminal.retryAfter
+	if f != nil {
+		a.ErrorCode, a.ErrorMessage, a.Retryable = f.code, f.message, f.retry
+		if a.StatusCode == 0 {
+			a.StatusCode = f.status
+		}
+		a.UpstreamErrorCode = l.UpstreamErrorCode
+		retryAfter = max(retryAfter, f.retryAfter)
+	}
+	a.Billing = l.BillAttempt(f == nil && a.ErrorCode == "")
+	if lease.KeyID != "" {
+		charge := usage.Charge{Lease: lease, Tokens: l.AccountedTokens()}
+		if a.Billing.CostUSD != nil {
+			charge.Cost = *a.Billing.CostUSD
+		}
+		t.upstreamCharges = append(t.upstreamCharges, charge)
+	}
+	l.Usage = requestlog.AddUsage(previousUsage, l.Usage)
+	l.UsageKnown = l.Usage.Fields != 0
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	if err = s.keyPolicy.RecordOutcome(cleanup, c, a, l.UpstreamErrorBody); err != nil {
+	ruleBody := l.UpstreamErrorBody
+	if terminal.ruleBody != "" {
+		ruleBody = terminal.ruleBody
+	}
+	if err = s.keyPolicy.FinishOutcome(cleanup, c, a, ruleBody, l.RequestID, readRelease, terminal.requestAction...); err != nil {
 		log.Printf("record key outcome: %v", err)
 	}
-	if err = s.routing.RecordCooldown(cleanup, c, *a, retryAfter); err != nil {
-		log.Printf("record cooldown: %v", err)
+	cooldown := *a
+	switch {
+	case terminal.pseudo400:
+		// Keep the vendor status for logs and classify the overload as a server failure.
+		cooldown.UpstreamErrorStatusCode = http.StatusInternalServerError
+	case terminal.shapeRefused:
+		cooldown.Retryable = false
+	case a.ErrorCode == "chat_failed":
+		cooldown.Retryable = terminal.chatRetryable
+	case terminal.incompleteCompletion,
+		forwarding.Transport == "http" && c.Target == protocol.Responses && f == nil && (a.ErrorCode == "responses_failed" || a.ErrorCode == "responses_incomplete"):
+		// A complete JSON response or completion event establishes upstream health.
+		cooldown.ErrorCode = ""
+	case f == nil && a.ErrorCode == "responses_incomplete":
+		// A standalone incomplete event does not establish successful stream completion.
+		cooldown.ErrorCode = "stream_interrupted"
+	case f == nil && a.ErrorCode == "responses_failed" && cooldown.UpstreamErrorStatusCode == 0:
+		cooldown.UpstreamErrorStatusCode = http.StatusOK
+	}
+	if reason := permit.Finish(cooldown, retryAfter); reason != "" {
+		s.telemetry.CooldownStarted(c.Channel.Name, reason)
+	}
+	if f == nil {
+		s.telemetry.UpstreamAttempt(c.Channel.Name, a.ErrorCode)
+		l.ErrorCode = a.ErrorCode
+	} else {
+		code := f.code
+		if f.streamError {
+			code = "upstream_stream_error"
+		}
+		t.priorChannel, t.retryReason = c.Channel.Name, code
+		switch code {
+		case "protocol_conversion_failed", "protocol_conversion_unsupported":
+			s.telemetry.ProtocolConversionFailed(l.Protocol, c.Target, "unsupported_field")
+		case "client_cancelled", "client_disconnect":
+		default:
+			s.telemetry.UpstreamAttempt(c.Channel.Name, code)
+		}
 	}
 	if f != nil {
 		f.retry = a.Retryable && !t.committed
@@ -218,6 +390,21 @@ func (t *proxyTurn) attempt(ctx context.Context, c routing.Candidate, a *request
 	s.notifications.Observe(*a)
 	t.trace.EndAttempt(c, *a)
 	return f
+}
+
+func (t *proxyTurn) recordFirstToken(c routing.Candidate, a *requestlog.Attempt, terminal *streamTerminal) {
+	if t.log.FirstTokenMs != 0 {
+		return
+	}
+	now := time.Now()
+	t.log.FirstTokenMs = max(1, now.UnixMilli()-t.log.CreatedAt)
+	elapsed := now.Sub(terminal.started).Milliseconds()
+	a.FirstTokenMs = max(1, elapsed)
+	t.server.telemetry.FirstToken(t.log.Alias, c.Channel.Name, t.log.FirstTokenMs)
+	t.trace.FirstToken(t.log.FirstTokenMs, a.FirstTokenMs)
+	if terminal.cooldown.RecordFirstToken(elapsed) {
+		t.server.telemetry.CooldownStarted(c.Channel.Name, "ttft_slow")
+	}
 }
 
 func (t *proxyTurn) interruption(ctx context.Context) *proxyFailure {
@@ -229,31 +416,78 @@ func (t *proxyTurn) interruption(ctx context.Context) *proxyFailure {
 	}
 	return &proxyFailure{status: 504, code: "upstream_timeout", message: "上游请求超时", retry: true}
 }
-func (t *proxyTurn) reportUpstream(status int, body []byte, retryAfter int) *proxyFailure {
-	var data struct {
-		Error struct {
-			Code          any
-			Type, Message string
-		}
-		Message string
+func (t *proxyTurn) reportUpstream(status int, body []byte, retryAfter time.Duration, terminal *streamTerminal, upstreamProtocol string) *proxyFailure {
+	envelope, _ := httpapi.DecodeObject(body)
+	if status == http.StatusTooManyRequests && retryAfter < 0 {
+		retryAfter = rateLimitRetryDelay(envelope)
 	}
-	_ = json.Unmarshal(body, &data)
-	code, _ := data.Error.Code.(string)
+	terminal.pseudo400 = upstreamPseudo400(status, envelope, body)
+	terminal.shapeRefused = !terminal.pseudo400 && protocol.ShapeRefusal(status, body)
+	code := upstreamErrorField(envelope, "code")
 	if code == "" {
-		code = data.Error.Type
+		code = upstreamErrorField(envelope, "type")
 	}
-	msg := data.Error.Message
-	if msg == "" {
-		msg = data.Message
-	}
-	if msg == "" {
-		msg = "上游请求失败"
+	if code == "" {
+		code = upstreamErrorField(envelope, "status")
 	}
 	t.log.UpstreamErrorCode = code
-	t.log.UpstreamErrorBody = string(body)
-	retry := status >= 500 || status == 401 || status == 403 || status == 404 || status == 408 || status == 429 || protocol.ShapeRefusal(status, body)
-	if status < 400 || status == 401 || status == 403 || status == 404 {
-		status = http.StatusBadGateway
+	t.log.UpstreamErrorBody = requestlog.Clip(string(body), 8192)
+	retry := terminal.pseudo400 || terminal.shapeRefused || status >= 500 || status == 401 || status == 403 || status == 404 || status == 429
+	native := !terminal.pseudo400 && isNativeUpstreamError(upstreamProtocol, t.log.Protocol, envelope)
+	f := &proxyFailure{
+		status: upstreamFailureStatus(status, terminal.pseudo400, native), code: "upstream_error",
+		message: upstreamFailureMessage(status, terminal.pseudo400), retry: retry,
 	}
-	return &proxyFailure{status: status, code: "upstream_error", message: requestlog.ScrubError(msg), retry: retry, retryAfter: retryAfter}
+	if retry {
+		f.retryAfter = max(0, retryAfter)
+	}
+	if native {
+		f.nativeErrorBody = body
+	}
+	return f
+}
+
+func upstreamFailureStatus(status int, pseudo400, native bool) int {
+	if pseudo400 {
+		return http.StatusBadGateway
+	}
+	if native {
+		return status
+	}
+	switch status {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity, http.StatusTooManyRequests:
+		return status
+	default:
+		return http.StatusBadGateway
+	}
+}
+
+func upstreamFailureMessage(status int, pseudo400 bool) string {
+	switch {
+	case pseudo400 || status >= 500:
+		return "上游服务不可用"
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return "上游凭据无效或无权访问"
+	case status == http.StatusTooManyRequests:
+		return "上游限流"
+	default:
+		return "上游返回错误 " + strconv.Itoa(status)
+	}
+}
+
+func isNativeUpstreamError(upstreamProtocol, downstreamProtocol string, envelope fields) bool {
+	detail, ok := envelope["error"].(fields)
+	if !ok {
+		return false
+	}
+	switch upstreamProtocol {
+	case protocol.Messages:
+		return upstreamProtocol == downstreamProtocol && errorText(envelope["type"]) == "error" &&
+			errorText(detail["type"]) != "" && errorText(detail["message"]) != ""
+	case protocol.Gemini:
+		_, err := strconv.ParseInt(errorText(detail["code"]), 10, 32)
+		return err == nil && errorText(detail["message"]) != ""
+	default:
+		return false
+	}
 }

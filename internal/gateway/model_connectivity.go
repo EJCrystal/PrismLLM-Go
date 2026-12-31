@@ -102,7 +102,7 @@ func (s *Server) checkModel(parent context.Context, probe detection.Probe) (resu
 	if err != nil {
 		return
 	}
-	data, err = s.upstream.Configure(ctx, c, p, headers, data, nil, "prismllm-test-"+store.NewID())
+	data, err = s.upstream.Configure(ctx, c, p, headers, data, nil, "prismllm-test-"+store.NewID(), false, nil)
 	if err != nil {
 		result.Failure = "无法应用上游请求设置"
 		return

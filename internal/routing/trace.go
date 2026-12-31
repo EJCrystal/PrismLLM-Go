@@ -1,6 +1,7 @@
 package routing
 
 import (
+	"maps"
 	"time"
 
 	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
@@ -25,7 +26,7 @@ func (rt *Router) StartTrace(pool []Candidate, entry *requestlog.Entry) *Trace {
 	now := time.Now().UnixMilli()
 	regular, fallback := []fields{}, []fields{}
 	for i, c := range pool {
-		if c.Cooldown.Until > now {
+		if c.Cooldown.Blocked(now) {
 			fallback = append(fallback, c.liveView(i))
 		} else {
 			regular = append(regular, c.liveView(i))
@@ -51,6 +52,21 @@ func (rt *Router) StartTrace(pool []Candidate, entry *requestlog.Entry) *Trace {
 	return &Trace{router: rt, entry: entry, view: view}
 }
 
+// SetCooldownFallback publishes the candidates eligible for the fallback pass.
+func (t *Trace) SetCooldownFallback(pool []Candidate) {
+	fallback := make([]fields, 0, len(pool))
+	for i, c := range pool {
+		c.breakdown = maps.Clone(c.breakdown)
+		c.breakdown["phase"] = "cooldown_fallback"
+		fallback = append(fallback, c.liveView(i))
+	}
+	t.router.mu.Lock()
+	defer t.router.mu.Unlock()
+	t.view["fallbackCandidates"] = fallback
+	t.view["updatedAt"] = time.Now().UnixMilli()
+	t.router.changes.Add(1)
+}
+
 // Attempt records a skipped candidate or starts a new upstream attempt.
 func (t *Trace) Attempt(c Candidate, skip string) {
 	t.router.mu.Lock()
@@ -62,6 +78,7 @@ func (t *Trace) Attempt(c Candidate, skip string) {
 		row["reason"] = skip
 		row["at"] = now
 		t.view["skipped"] = append(t.view["skipped"].([]fields), row)
+		t.router.changes.Add(1)
 		return
 	}
 	attempts := t.view["attempts"].([]fields)
@@ -75,6 +92,18 @@ func (t *Trace) Attempt(c Candidate, skip string) {
 	}
 	t.view["attempts"] = append(attempts, row)
 	t.view["state"] = "attempting"
+}
+
+// FirstToken publishes the request and attempt latencies while streaming.
+func (t *Trace) FirstToken(requestMs, attemptMs int64) {
+	rt := t.router
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	t.view["firstTokenMs"] = requestMs
+	t.view["updatedAt"] = time.Now().UnixMilli()
+	attempts := t.view["attempts"].([]fields)
+	attempts[len(attempts)-1]["firstTokenMs"] = attemptMs
+	rt.changes.Add(1)
 }
 
 // EndAttempt publishes the upstream result and refreshes its scheduling sample.
@@ -119,6 +148,19 @@ func (t *Trace) EndAttempt(c Candidate, a requestlog.Attempt) {
 		v.first += a.FirstTokenMs
 	}
 	v.last = row
+	rt.changes.Add(1)
+}
+
+// ReplayChatAttempt updates the final live attempt without sampling it again.
+func (t *Trace) ReplayChatAttempt(a requestlog.Attempt) {
+	rt := t.router
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	attempts := t.view["attempts"].([]fields)
+	if len(attempts) == 0 {
+		return
+	}
+	attempts[len(attempts)-1]["errorCode"] = a.ErrorCode
 	rt.changes.Add(1)
 }
 

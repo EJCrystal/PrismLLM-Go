@@ -17,7 +17,7 @@ import (
 const keySelect = `SELECT id,name,key_prefix,enabled,expires_at,created_at,rotated_at,revoked_at,config_version,
     daily_request_limit,daily_token_limit,trim_scale(daily_usd_limit)::text,requests_per_minute,max_concurrent_requests,
     coalesce(daily_reset_timezone,'UTC'),coalesce(daily_reset_time,'00:00'),quota_reset_revision,
-    ip_allowlist,ip_denylist,
+    ip_allowlist,ip_denylist,strict_passthrough,
     CASE WHEN access_channels_restricted THEN 'allowlist' WHEN access_channels_denied THEN 'denylist' ELSE 'unrestricted' END,
     CASE WHEN access_models_restricted THEN 'allowlist' WHEN access_models_denied THEN 'denylist' ELSE 'unrestricted' END,
     CASE WHEN access_channel_keys_restricted THEN 'allowlist' WHEN access_channel_keys_denied THEN 'denylist' ELSE 'unrestricted' END,
@@ -36,7 +36,7 @@ func scanKey(row store.Scanner) (*Key, error) {
 	var allow, deny, channels, models, keys []byte
 	err := row.Scan(&c.ID, &c.Name, &c.KeyPrefix, &c.Enabled, &c.ExpiresAt, &c.CreatedAt, &c.RotatedAt, &c.RevokedAt, &c.ConfigVersion,
 		&c.DailyRequestLimit, &c.DailyTokenLimit, &c.DailyUSDLimit, &c.RequestsPerMinute, &c.MaxConcurrentRequests,
-		&c.DailyResetTimezone, &c.DailyResetTime, &c.ResetRevision, &allow, &deny, &p.Channels.Mode, &p.Models.Mode, &p.ChannelKeys.Mode,
+		&c.DailyResetTimezone, &c.DailyResetTime, &c.ResetRevision, &allow, &deny, &p.StrictPassthrough, &p.Channels.Mode, &p.Models.Mode, &p.ChannelKeys.Mode,
 		&channels, &models, &keys)
 	if err != nil {
 		return nil, err
@@ -66,23 +66,42 @@ func (s *Service) Lookup(ctx context.Context, rawKey string) (*Key, error) {
 	return c, err
 }
 
-func (s *Service) loadUsage(ctx context.Context, clients []*Key) error {
+// Find reads a caller key's saved configuration, including inactive keys.
+func (s *Service) Find(ctx context.Context, id string) (*Key, error) {
+	c, err := scanKey(s.db.QueryRowContext(ctx, keySelect+"WHERE id=$1", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return c, err
+}
+
+func (s *Service) loadUsage(ctx context.Context, clients []*Key, includePeriod bool) error {
 	if len(clients) == 0 {
 		return nil
 	}
-	var ids []string
-	var revisions, periods []int64
-	byID := map[string]*Key{}
-	now := time.Now()
+	ids := make([]string, 0, len(clients))
 	for _, k := range clients {
-		period, _, err := config.DailyWindow(now, k.DailyResetTimezone, k.DailyResetTime)
+		ids = append(ids, k.ID)
+	}
+	var revisions, periods []int64
+	byID := make(map[string]*Key, len(clients))
+	now, activity := s.activity.ClientActivity(ids)
+	sampledAt := now.UnixMilli()
+	for _, k := range clients {
+		period, start, reset, err := config.DailyWindowBounds(now, k.DailyResetTimezone, k.DailyResetTime)
 		if err != nil {
 			return err
 		}
-		k.QuotaUsage.ConcurrentRequests = s.activity.InFlight(k.ID)
-		k.QuotaUsage.CurrentMinuteRequests = s.activity.MinuteRequests(k.ID)
+		if includePeriod && (k.DailyTokenLimit != nil || k.DailyRequestLimit != nil || k.DailyUSDLimit != nil) {
+			periodStart := max(start.UnixMilli(), k.CreatedAt)
+			nextResetAt := reset.UnixMilli()
+			k.QuotaUsage.SampledAt = &sampledAt
+			k.QuotaUsage.PeriodStart = &periodStart
+			k.QuotaUsage.NextResetAt = &nextResetAt
+		}
+		k.QuotaUsage.ConcurrentRequests = activity[k.ID].ConcurrentRequests
+		k.QuotaUsage.CurrentMinuteRequests = activity[k.ID].CurrentMinuteRequests
 		byID[k.ID] = k
-		ids = append(ids, k.ID)
 		revisions = append(revisions, k.ResetRevision)
 		periods = append(periods, period)
 	}
@@ -98,9 +117,8 @@ func (s *Service) loadUsage(ctx context.Context, clients []*Key) error {
 		if err := rows.Scan(&id, &u.DailyRequests, &u.DailyTokens, &u.DailyUSDCost); err != nil {
 			return err
 		}
-		u.ConcurrentRequests = byID[id].QuotaUsage.ConcurrentRequests
-		u.CurrentMinuteRequests = byID[id].QuotaUsage.CurrentMinuteRequests
-		byID[id].QuotaUsage = u
+		usage := &byID[id].QuotaUsage
+		usage.DailyRequests, usage.DailyTokens, usage.DailyUSDCost = u.DailyRequests, u.DailyTokens, u.DailyUSDCost
 	}
 	return rows.Err()
 }

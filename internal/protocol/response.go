@@ -92,15 +92,14 @@ func (c Converter) Response(from, to, model string, body []byte) ([]byte, Usage,
 	if err != nil {
 		return nil, Usage{}, err
 	}
-	fields := usageFields{}
-	usage := fields.read(from, in)
+	usage := ParseUsage(from, in)
 	if from == to {
 		return body, usage, nil
 	}
 	if err := upstreamError(in); err != nil {
 		return nil, usage, err
 	}
-	answer := completion{id: responseID(in), model: model, created: num(in["created"], in["created_at"]), usage: usage, usageKnown: len(fields) > 0}
+	answer := completion{id: responseID(in), model: model, created: num(in["created"], in["created_at"]), usage: usage, usageKnown: usage.Fields != 0}
 	if answer.created == 0 {
 		answer.created = time.Now().Unix()
 	}

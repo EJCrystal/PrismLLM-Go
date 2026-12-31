@@ -40,7 +40,7 @@ describe('channel health detail dashboard', () => {
     byModel: [{ id: 'model', name: 'long-provider-model-name', metrics: { ...metrics } }],
     byProtocol: [{ id: 'responses', name: 'Responses', metrics: { ...metrics } }],
     byKey: [{ id: 'key-1', name: '主密钥', metrics: { ...metrics } }],
-    availability: [{ ...active }], errors: [{ code: 'responses_failed', count: 5, lastAt: timestamp }],
+    cooldownEvents: [], availability: [{ ...active }], errors: [{ code: 'responses_failed', count: 5, lastAt: timestamp }],
   })
   const usageFixture = () => ({
     total: { requests: 90, inputTokens: 1000, cachedTokens: 500, cachedWriteTokens: 20 },
@@ -83,7 +83,7 @@ describe('channel health detail dashboard', () => {
       await nextTick()
       return state
     } }
-    const html = await renderToString(createSSRApp(wrapper, { channel, initialWindow: '24h', concurrentRequests: 0, onClose: changed => events.push(['close', changed]), onChanged: () => events.push(['changed']), ...props }))
+    const html = await renderToString(createSSRApp(wrapper, { channel, initialWindow: '24h', concurrentRequests: 0, onClose: changed => events.push(['close', changed]), onChanged: () => events.push(['changed']), onLogs: query => events.push(['logs', query]), ...props }))
     return { state, events, document: new JSDOM(html).window.document, html }
   }
 
@@ -99,7 +99,7 @@ describe('channel health detail dashboard', () => {
     assert.ok(overview.querySelector('.health-explanation').textContent.includes('22944.4 tok/s'))
     assert.ok(document.querySelector('.health-metric-warning'))
     assert.doesNotMatch(document.body.textContent, /绿色实色表示/)
-    assert.equal(document.querySelectorAll('.health-responsive-table td[data-label]').length, 5)
+    assert.equal(document.querySelectorAll('.health-responsive-table td[data-label]').length, 6)
   })
 
   it('matches the list daily verdict by default even when recent health differs', async () => {
@@ -242,6 +242,74 @@ describe('channel health detail dashboard', () => {
     assert.deepEqual([...legend.querySelectorAll('span')].map(item => item.textContent.trim()), ['正常', '需关注 ≥ 5.0% 失败', '异常 ≥ 20.0% 失败', '无请求'])
     assert.equal(document.querySelector('.health-history-bar.selected').getAttribute('aria-pressed'), 'true')
     assert.match(document.querySelector('.health-bucket-detail').textContent, /1 次尝试/)
+  })
+
+  it('opens logs with both the upstream model and key from the breakdown row', async () => {
+    const data = fixture()
+    const model = 'provider-model'
+    const keyId = 'key-1'
+    data.byModelKey = [
+      { id: JSON.stringify([model, keyId]), model, keyId, name: '主密钥', metrics: { ...metrics } },
+      { id: JSON.stringify([model, null]), model, keyId: null, name: '未知密钥', metrics: { ...metrics } },
+    ]
+    const { document, events } = await render({ data, interact: state => {
+      state.dimension.value = 'byModelKey'
+      state.openFailureLogs(state.rowCriteria(state.rows.value[0]))
+    } })
+    const [row, withoutKey] = document.querySelectorAll('.health-breakdown tbody tr')
+    assert.match(row.textContent, /provider-model · 主密钥/)
+    assert.match(row.querySelector('button').textContent, /5 次失败/)
+    assert.equal(withoutKey.querySelector('button'), null)
+    assert.deepEqual(events, [['logs', {
+      channelId: channel.id, channelName: channel.name, from: data.report.from, to: data.report.to, model, keyId,
+    }]])
+  })
+
+  it('keeps cooldown history and bucket markers inside their half-open time ranges', async () => {
+    const data = fixture()
+    data.cooldownEvents = [
+      { at: timestamp, scope: 'channel', cleared: true, reason: 'outside-end' },
+      { at: timestamp - 1000, scope: 'key', keyName: '备用账号', cleared: true },
+      { at: timestamp - 2000, scope: 'candidate', keyName: '主密钥', model: 'my:model', reason: 'rate_limited', cleared: false },
+      { at: data.report.from, scope: 'channel', reason: 'transient', cleared: false },
+      { at: data.report.from - 1, scope: 'channel', reason: 'outside-start', cleared: false },
+    ]
+    const { document } = await render({ data, interact: state => { state.selectedBucket.value = 2 } })
+    const history = document.querySelector('[aria-label="冷却记录"]')
+    assert.deepEqual([...history.querySelectorAll('li span')].map(node => node.textContent), [
+      '解除冷却 · 备用账号', '设置冷却 · 主密钥 · my:model · 上游限流', '设置冷却 · 渠道 · 瞬时错误',
+    ])
+    assert.deepEqual([...document.querySelectorAll('.health-history-bar')].map(button => button.querySelector('.health-cooldown-marker')?.textContent ?? ''), ['', '', '◆', '◆'])
+    const selected = document.querySelector('[aria-label="此时段的冷却变更"]')
+    assert.equal(selected.querySelectorAll('li').length, 1)
+    assert.match(selected.textContent, /my:model/)
+    assert.doesNotMatch(selected.textContent, /备用账号/)
+  })
+
+  it('shows an explicit empty cooldown history without trend markers', async () => {
+    const { document } = await render()
+    assert.match(document.querySelector('[aria-label="冷却记录"]').textContent, /所选时间内暂无记录/)
+    assert.equal(document.querySelectorAll('.health-cooldown-marker').length, 0)
+  })
+
+  it('shows recent failures inside the half-open report window and opens the selected log', async () => {
+    const data = fixture()
+    const { from, to } = data.report
+    const attempt = (id, createdAt, outcome = 'FAILURE') => ({
+      logId: id, attemptIndex: 1, createdAt, outcome, upstreamModel: 'model-' + id, elapsedMs: 100,
+    })
+    data.report.channels[0].recentAttempts = [
+      attempt(1, from - 1), attempt(2, from), attempt(3, from + 1, 'SUCCESS'), attempt(4, to - 1), attempt(5, to),
+    ]
+    const { document, events } = await render({ data, interact: state => {
+      assert.deepEqual(state.failedAttempts.value.map(item => item.logId), [4, 2])
+      state.openFailureLogs({ logId: state.failedAttempts.value[0].logId })
+    } })
+    const buttons = [...document.querySelectorAll('[aria-label="近期失败尝试"] button')]
+    assert.equal(buttons.length, 2)
+    assert.match(buttons[0].textContent, /model-4.*查看请求/)
+    assert.match(buttons[1].textContent, /model-2.*查看请求/)
+    assert.deepEqual(events, [['logs', { channelId: channel.id, channelName: channel.name, from, to, logId: 4 }]])
   })
 
   it('does not imply a healthy route without authorized candidates or fabricate observations', async () => {

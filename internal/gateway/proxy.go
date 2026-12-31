@@ -19,7 +19,6 @@ import (
 	"github.com/EJCrystal/PrismLLM-Go/internal/credential"
 	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
 	"github.com/EJCrystal/PrismLLM-Go/internal/protocol"
-	"github.com/EJCrystal/PrismLLM-Go/internal/redaction"
 	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
 	"github.com/EJCrystal/PrismLLM-Go/internal/routing"
 	"github.com/EJCrystal/PrismLLM-Go/internal/store"
@@ -36,17 +35,21 @@ type proxyTurn struct {
 	trace                          *routing.Trace
 	session, affinity, traceparent string
 	committed                      bool
+	committedStatus                int
+	priorChannel, retryReason      string
 	bytesOut                       int64
-	mask                           *redaction.Session
-	search                         *searchPlan
-	clientLease, upstreamLease     usage.Lease
+	clientLease                    usage.Lease
+	upstreamCharges                []usage.Charge
 }
 
 type proxyFailure struct {
-	status        int
-	code, message string
-	retry         bool
-	retryAfter    int
+	status          int
+	code, message   string
+	retry           bool
+	retryAfter      time.Duration
+	streamError     bool
+	chatReplay      []byte
+	nativeErrorBody []byte
 }
 
 func failure(status int, code, msg string) *proxyFailure {
@@ -107,7 +110,17 @@ func (f *proxyFailure) envelope(p string) fields {
 func (f *proxyFailure) respond(w http.ResponseWriter, p string) {
 	w.Header().Set("X-Prism-Error-Code", f.code)
 	if f.retryAfter > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(f.retryAfter))
+		seconds := f.retryAfter / time.Second
+		if f.retryAfter%time.Second > 0 {
+			seconds++
+		}
+		w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+	}
+	if f.nativeErrorBody != nil && (p == protocol.Messages || p == protocol.Gemini) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(f.status)
+		_, _ = w.Write(f.nativeErrorBody)
+		return
 	}
 	httpapi.JSON(w, f.status, f.envelope(p))
 }
@@ -169,13 +182,10 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		for _, c := range route.Pool {
-			if c.Selectable() != "" || c.Policy.Disabled || !client.AllowsRoute(c.Channel.ID, c.Key.ID) {
+			if c.Selectable() != "" || !client.AllowsRoute(c.Channel.ID, c.Key.ID, c.Channel.RequestPassthrough) {
 				continue
 			}
-			if p == protocol.Gemini && !c.Supports(p) {
-				continue
-			}
-			if p == "" && c.Channel.RequestPassthrough && !slices.ContainsFunc(c.Protocols, func(name string) bool { return name != protocol.Gemini }) {
+			if p == protocol.Gemini && !slices.Contains(c.Protocols, p) {
 				continue
 			}
 			ids = append(ids, id)
@@ -216,26 +226,35 @@ func (t *proxyTurn) serve(frame []byte) *proxyFailure {
 		if !t.committed && t.ws == nil {
 			f.respond(t.w, l.Protocol)
 		}
-	} else {
+	} else if l.ErrorCode == "" {
 		l.FailureStage = ""
+	} else if l.Stream {
+		l.FailureStage = "streaming"
 	}
 	l.TotalMs = time.Now().UnixMilli() - l.CreatedAt
+	status := l.StatusCode
+	if t.committed {
+		status = t.committedStatus
+	}
+	s.telemetry.Request(l.Alias, l.ChannelID, status, l.TotalMs, l.ErrorCode != "")
+	if l.UsageKnown && l.ChannelID != "" {
+		s.telemetry.Tokens(l.Alias, "input", l.Usage.Input)
+		s.telemetry.Tokens(l.Alias, "output", l.Usage.Output)
+		s.telemetry.Tokens(l.Alias, "cached", l.Usage.Cached)
+		s.telemetry.Tokens(l.Alias, "total", l.Usage.Total)
+	}
 	t.trace.End(t.bytesOut)
-	id, err := s.usage.Finish(ctx, *l, t.clientLease, t.upstreamLease)
+	_, err := s.usage.Finish(ctx, *l, t.clientLease, t.upstreamCharges)
 	if err != nil {
 		log.Printf("request %s settlement: %v", l.RequestID, err)
-	}
-	if t.mask != nil {
-		finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer stop()
-		if err := s.redaction.Finish(finish, t.mask, l, id); err != nil {
-			log.Printf("redaction recording: %v", err)
-		}
 	}
 	return f
 }
 func (t *proxyTurn) execute(frame []byte) *proxyFailure {
 	s, l, ctx := t.server, &t.log, t.r.Context()
+	if !s.durableStorageReady() {
+		return failure(http.StatusServiceUnavailable, "durable_storage_unavailable", "持久补偿存储不可用，请检查磁盘")
+	}
 	client, f := s.authenticate(t.r, l.Protocol)
 	if client != nil {
 		l.ClientKeyID, l.ClientKeyName = client.ID, client.Name
@@ -261,27 +280,20 @@ func (t *proxyTurn) execute(frame []byte) *proxyFailure {
 	if f = t.readOptions(data); f != nil {
 		return f
 	}
-	t.mask, err = s.redaction.Redact(ctx, frame, client.ID, t.session)
-	if err != nil {
-		return failure(503, "redaction_unavailable", "脱敏服务暂不可用")
+	if l.Stream {
+		s.telemetry.BeginStream()
+		defer s.telemetry.EndStream()
 	}
-	if t.mask.Blocked {
-		return failure(400, "redaction_blocked", "请求命中拦截规则")
-	}
-	l.Body = t.mask.Body
+	l.Body = frame
 	l.FailureStage = "routing"
 	pool, f := t.candidates(ctx)
 	if f != nil {
 		return f
 	}
-	if l.Protocol == protocol.Responses && t.ws == nil {
-		if err = t.planSearch(ctx, pool); err != nil {
-			return storageFailure(err)
-		}
-	}
 	release, reason, after := s.routing.Admit(client.ID, "", l.Alias, client.Limits)
 	if release == nil {
-		return &proxyFailure{status: 429, code: reason, message: "调用方请求过于频繁", retryAfter: after}
+		s.telemetry.QuotaRejected(reason)
+		return &proxyFailure{status: 429, code: reason, message: "调用方请求过于频繁", retryAfter: time.Duration(after) * time.Second}
 	}
 	defer release()
 	t.clientLease, err = s.usage.Reserve(ctx, client.ID, false)
@@ -289,33 +301,20 @@ func (t *proxyTurn) execute(frame []byte) *proxyFailure {
 		return storageFailure(err)
 	}
 	if lease := t.clientLease; lease.Blocked {
-		return &proxyFailure{status: 429, code: lease.Reason, message: "调用方今日额度已用尽", retryAfter: max(1, int(time.Until(lease.ResetAt).Seconds()))}
+		s.telemetry.QuotaRejected(lease.Reason)
+		return &proxyFailure{status: 429, code: lease.Reason, message: "调用方今日额度已用尽", retryAfter: max(time.Second, time.Until(lease.ResetAt))}
 	}
 	return t.route(ctx, pool)
 }
 func (t *proxyTurn) readOptions(data fields) *proxyFailure {
 	l := &t.log
-	var efforts []any
-	switch l.Protocol {
-	case protocol.Gemini:
+	if l.Protocol == protocol.Gemini {
 		path := t.r.PathValue("action")
 		i := strings.LastIndexByte(path, ':')
 		if i < 0 || (path[i+1:] != "generateContent" && path[i+1:] != "streamGenerateContent") {
 			return failure(404, "unsupported_gemini_action", "仅支持 generateContent 和 streamGenerateContent")
 		}
 		l.Alias, l.Stream = path[:i], path[i+1:] == "streamGenerateContent"
-		gen, _ := data["generationConfig"].(fields)
-		thinking, _ := gen["thinkingConfig"].(fields)
-		efforts = []any{thinking["thinkingLevel"]}
-	case protocol.Responses:
-		reasoning, _ := data["reasoning"].(fields)
-		efforts = []any{reasoning["effort"]}
-	case protocol.Chat:
-		efforts = []any{data["reasoning_effort"]}
-	case protocol.Messages:
-		output, _ := data["output_config"].(fields)
-		thinking, _ := data["thinking"].(fields)
-		efforts = []any{output["effort"], thinking["effort"]}
 	}
 	if l.Protocol != protocol.Gemini {
 		l.Alias, _ = data["model"].(string)
@@ -335,19 +334,10 @@ func (t *proxyTurn) readOptions(data fields) *proxyFailure {
 	if strings.TrimSpace(l.Alias) == "" {
 		return failure(400, "invalid_model", "model 必须是非空字符串")
 	}
-	for _, v := range efforts {
-		if v == nil {
-			continue
-		}
-		effort, _ := v.(string)
-		switch strings.ToLower(effort) {
-		case "none", "minimal", "low", "medium", "high", "xhigh", "max":
-			if l.ReasoningEffort == "" {
-				l.ReasoningEffort = effort
-			}
-		default:
-			return failure(400, "invalid_reasoning_effort", "推理档位无效")
-		}
+	mode, effort, valid := protocol.RequestReasoning(data, l.Protocol)
+	l.ReasoningMode, l.ReasoningEffort = mode, effort
+	if !valid {
+		return failure(400, "invalid_reasoning_effort", "推理档位无效")
 	}
 	t.session = envHeader(t.r, "Session-Id", "Session_id", "X-Session-Id", "Thread-Id")
 	if t.session == "" {

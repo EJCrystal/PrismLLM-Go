@@ -56,6 +56,7 @@ describe('调用方密钥页面 IP 规则交互', () => {
     const empty = { render: () => null }
     const components = {
       Icon: empty, CopyButton: empty, ClientKeyAccessFields: empty, ErrorState: empty, TablePlaceholder: empty,
+      ResponsesConnections: empty, RoutePreview: empty,
       ActionMenu: { setup: (_, { slots }) => () => h('div', slots.default?.()) },
       Modal: { props: ['title'], setup: (props, { slots }) => () => h('section', { role: 'dialog', 'aria-label': props.title }, [slots.default?.(), slots.footer?.()]) },
     }

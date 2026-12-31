@@ -29,7 +29,7 @@ const ChannelKeyRateLimitModal = defineAsyncComponent(() => import('./ChannelKey
 const ChannelQuotaModal = defineAsyncComponent(() => import('./ChannelQuotaModal.vue'))
 const ChannelOccupancyModal = defineAsyncComponent(() => import('./ChannelOccupancyModal.vue'))
 const ChannelHealthModal = defineAsyncComponent(() => import('./ChannelHealthModal.vue'))
-import type { ChannelEgressProxy, ProxyBinding } from '../types/api'
+import type { ChannelEgressProxy, ModelRouteEditTarget, ProxyBinding } from '../types/api'
 import { cooldownSummaryText } from '../utils/cooldown'
 import TablePlaceholder from './TablePlaceholder.vue'
 import ErrorState from './ErrorState.vue'
@@ -111,11 +111,23 @@ interface RateLimitTarget {
   rule: ChannelKeyRateLimitDraft & Record<string, unknown>
 }
 
-function canLeave(): boolean { return true }
+function canLeave(): boolean {
+  if (saving.value || rateLimitTarget.value) return false
+  return !isFormDirty.value || window.confirm('当前渠道配置尚未保存，确定放弃修改吗？')
+}
+
+function beforeUnload(event: BeforeUnloadEvent): void {
+  if (!saving.value && !isFormDirty.value && !rateLimitTarget.value) return
+  event.preventDefault()
+  event.returnValue = true
+}
+onMounted(() => window.addEventListener('beforeunload', beforeUnload))
+onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
 defineExpose({ canLeave })
 
-const props = defineProps<{ pendingBinding?: ProxyBinding | null }>()
-const emit = defineEmits<{ (event: 'binding-opened'): void }>()
+const props = defineProps<{ pendingBinding?: ProxyBinding | ModelRouteEditTarget | null; initialHealthId?: string }>()
+let pendingHealthId = props.initialHealthId
+const emit = defineEmits<{ 'binding-opened': []; 'health-logs': [query: import('../types/api').HealthLogFilter] }>()
 const channels = ref<Channel[]>([])
 const proxyPool = ref<ChannelEgressProxy[]>([])
 const poolLoading = ref(false)
@@ -897,6 +909,10 @@ function addKey() {
 }
 
 function removeKey(index: number): void {
+  if (channelKeys.value.length <= 1) {
+    notify('渠道至少需要一个密钥。如需停用，请使用渠道开关', 'warning')
+    return
+  }
   const [removed] = channelKeys.value.splice(index, 1)
   if (selectedChannelKeyId.value === removed.localId) {
     const nextKey = channelKeys.value[Math.min(index, channelKeys.value.length - 1)]
@@ -1058,7 +1074,7 @@ async function toggleChannelEnabled(channel: Channel): Promise<void> {
   channelToggleSavingIds.value = [...channelToggleSavingIds.value, channel.id]
   const enabled = !channel.enabled
   try {
-    const updated = await api.updateChannel(channel.id, buildChannelTogglePayload(channel, enabled))
+    const updated = await api.updateChannelEnabled(channel.id, buildChannelTogglePayload(channel, enabled))
     listRevision++
     loading.value = false
     const index = channels.value.findIndex((item) => item.id === channel.id)
@@ -1087,15 +1103,27 @@ async function load(): Promise<boolean> {
     ])
     if (request !== listRevision) return false
     channels.value = channelsData ?? []
+    if (pendingHealthId && !listDisposed) {
+      healthTarget.value = channels.value.find(channel => channel.id === pendingHealthId) ?? null
+      if (!healthTarget.value) notify('关联提供商已删除', 'warning')
+      pendingHealthId = undefined
+    }
     const binding = props.pendingBinding
     if (binding && !listDisposed) {
       emit('binding-opened')
       const channel = channels.value.find(item => item.id === binding.channelId)
-      if (!channel?.keys.some(key => key.id === binding.keyId)) {
-        notify('关联密钥已不存在，请刷新代理池', 'warning')
+      if (!channel) {
+        notify('关联提供商已删除', 'warning')
+      } else if (binding.keyId != null && !channel.keys?.some(key => key.id === binding.keyId)) {
+        notify('section' in binding ? '关联密钥已不存在，请刷新模型路由' : '关联密钥已不存在，请刷新代理池', 'warning')
       } else if (!showForm.value) {
+        const section = 'section' in binding ? binding.section : 'keys'
         openEdit(channel, binding.keyId)
-        activeFormSection.value = 'keys'
+        if (section === 'keys' && binding.keyId && selectedChannelKey.value) {
+          focusChannelKeyInForm(selectedChannelKey.value)
+        } else {
+          focusFormSection(section)
+        }
       }
     }
     prices.value = pricesData ?? []
@@ -2064,7 +2092,7 @@ onMounted(() => {
       <p v-else-if="(!loading || refreshing) && providerItems.length" class="channel-mobile-empty muted">当前筛选条件下没有提供商</p>
     </div>
 
-    <ChannelHealthModal v-if="healthTarget" :key="healthTarget.id" :channel="healthTarget" :initial-window="healthWindow" :concurrent-requests="occupancy ? channelConcurrent(healthTarget.id) : undefined" @close="onCloseHealthModal" />
+    <ChannelHealthModal v-if="healthTarget" :key="healthTarget.id" :channel="healthTarget" :initial-window="healthWindow" :concurrent-requests="occupancy ? channelConcurrent(healthTarget.id) : undefined" @close="onCloseHealthModal" @logs="emit('health-logs', $event)" />
     <ChannelOccupancyModal
       v-if="occupancyTarget"
       :channel="occupancyTarget"
@@ -2285,7 +2313,7 @@ onMounted(() => {
               <span v-else class="muted small">使用已保存密钥探测四种协议，每种最多 1 token。</span>
             </div>
             <p v-if="form.requestPassthrough" class="channel-form-note">
-              透传请求跳过全局和渠道覆盖、系统提示词替换与网关搜索。需要脱敏或改写模型名时，此渠道不可用。模型同步和探测仍使用原配置。
+              透传请求跳过协议转换、全局和渠道覆盖及系统提示词替换。请求模型名须与上游一致。模型同步和探测仍使用原配置。
             </p>
             <p v-else class="channel-form-note">同协议优先，需要转换时按上方顺序选择目标协议。</p>
             <p class="channel-form-note">基础地址留空时继承渠道基础地址；同一接入点的不同协议使用不同版本前缀时可按协议覆盖，例如 Gemini 填写 https://api.example.com/v1beta。</p>

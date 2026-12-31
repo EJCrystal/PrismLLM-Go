@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -39,29 +40,109 @@ func Audit(r *http.Request, action, targetType, targetID string, details any) {
 	state.details = details
 }
 
+// SkipAudit suppresses the audit entry for a successful request that changed nothing.
+func SkipAudit(r *http.Request) {
+	if state := stateFrom(r); state != nil {
+		state.skipAudit = true
+	}
+}
+
+// WriteSuccessAudit writes an authenticated change's audit entry in tx.
+func WriteSuccessAudit(tx *sql.Tx, w http.ResponseWriter, r *http.Request, details any) error {
+	state := stateFrom(r)
+	if state == nil {
+		return nil
+	}
+	data, err := json.Marshal(details)
+	if err != nil {
+		return err
+	}
+	event := state.admin.auditEntry(r, w, state, http.StatusOK, data)
+	err = event.insert(r.Context(), tx)
+	if err != nil {
+		state.admin.auditFailed(state.action, err)
+	}
+	return err
+}
+
+// AuditCommitted suppresses the fallback write once the transaction commits.
+func AuditCommitted(r *http.Request) {
+	if state := stateFrom(r); state != nil {
+		state.auditCommitted = true
+	}
+}
+
 func (s *Service) recordAudit(r *http.Request, w *auditWriter) {
 	a := w.state
-	result := "success"
-	if a.status >= 400 {
-		result = "failure"
-	} else if a.actor != "" {
-		s.ProvidersChanged()
+	if a.skipAudit && a.status < 400 {
+		return
 	}
-	var details *string
-	if a.details != nil {
-		data, err := json.Marshal(a.details)
-		if err == nil {
-			v := string(data)
-			details = &v
+	if a.status < 400 {
+		if a.actor != "" {
+			s.ProvidersChanged()
 		}
+		if a.auditCommitted {
+			return
+		}
+	}
+	var details json.RawMessage
+	if a.details != nil {
+		details, _ = json.Marshal(a.details)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_, err := s.db.ExecContext(ctx, `insert into admin_audit_logs(actor,action,method,path,status_code,result,request_id,source_ip,error_code,created_at,details)
-        values(nullif($1,''),$2,$3,left($4,500),$5,$6,$7,$8,nullif($9,''),$10,$11)`, a.actor, a.action, r.Method, r.URL.Path, a.status, result, w.Header().Get("X-Request-Id"), s.sourceIP(r), w.Header().Get("X-Prism-Error-Code"), time.Now().UnixMilli(), details)
+	event := s.auditEntry(r, w, a, a.status, details)
+	err := s.persistAudit(ctx, event)
 	if err != nil {
-		log.Printf("audit failed for %s: %T", a.action, err)
+		s.auditFailed(a.action, err)
 	}
+}
+
+type auditExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+type auditEntry struct {
+	ID, Actor, Action, Method, Path string
+	RequestID, SourceIP, ErrorCode  string
+	Status                          int
+	CreatedAt                       int64
+	Details                         json.RawMessage
+}
+
+func (s *Service) auditEntry(r *http.Request, w http.ResponseWriter, state *requestState, status int, details json.RawMessage) auditEntry {
+	return auditEntry{
+		Actor: httpapi.Clip(state.actor, 100), Action: httpapi.Clip(state.action, 80), Method: httpapi.Clip(r.Method, 10), Path: httpapi.Clip(r.URL.Path, 500),
+		RequestID: httpapi.Clip(w.Header().Get("X-Request-Id"), 64), SourceIP: httpapi.Clip(s.sourceIP(r), 100), ErrorCode: httpapi.Clip(w.Header().Get("X-Prism-Error-Code"), 100),
+		Status: status, CreatedAt: time.Now().UnixMilli(), Details: details,
+	}
+}
+
+func (e auditEntry) insert(ctx context.Context, db auditExecer) error {
+	result := "success"
+	if e.Status >= 400 {
+		result = "failure"
+	}
+	query := `insert into admin_audit_logs(actor,action,method,path,status_code,result,request_id,source_ip,error_code,created_at,details)
+        select nullif($1,''),$2,$3,$4,$5,$6,$7,$8,nullif($9,''),$10,$11`
+	args := []any{e.Actor, e.Action, e.Method, e.Path, e.Status, result, e.RequestID, e.SourceIP, e.ErrorCode, e.CreatedAt, store.Nullable(string(e.Details))}
+	if e.ID != "" {
+		// Both writes share the statement transaction so an ambiguous commit can be retried safely.
+		query = `with receipt as (
+            insert into durable_admin_audit_receipts(event_id,created_at) values($12,$10)
+            on conflict(event_id) do nothing returning event_id
+        ) ` + query + " from receipt"
+		args = append(args, e.ID)
+	}
+	_, err := db.ExecContext(ctx, query, args...)
+	return err
+}
+
+func (s *Service) auditFailed(action string, err error) {
+	if s.metrics != nil {
+		s.metrics.AuditWriteFailures.Inc()
+	}
+	log.Printf("audit failed for %s: %T", action, err)
 }
 
 func (s *Service) auditLogs(w http.ResponseWriter, r *http.Request) {

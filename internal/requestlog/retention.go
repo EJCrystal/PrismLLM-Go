@@ -90,7 +90,7 @@ func (s *Service) updateRetention(w http.ResponseWriter, r *http.Request) {
 		httpapi.Fail(w, 400, "invalid_retention_days", "请求日志保留天数必须在 1 到 3650 之间")
 		return
 	}
-	if input.DailyCleanupTimezone != nil && (input.DailyCleanupTime == nil || *input.DailyCleanupTime == "") {
+	if input.DailyCleanupTimezone != nil && (input.DailyCleanupTime == nil || strings.TrimSpace(*input.DailyCleanupTime) == "" || strings.TrimSpace(*input.DailyCleanupTimezone) == "") {
 		httpapi.Fail(w, 400, "invalid_daily_cleanup", "设置清理时区时请同时指定每日清理时间")
 		return
 	}
@@ -157,23 +157,19 @@ func (s *Service) cleanupLogs(ctx context.Context) (map[string]int64, error) {
 		return nil, err
 	}
 	var deleted int64
-	for _, table := range []string{"request_logs", "redaction_hits", "redaction_request_logs"} {
-		// Each page is a separate transaction. Request bodies and attempts cascade.
-		for {
-			res, err := s.db.ExecContext(ctx, "delete from "+table+" where id in (select id from "+table+" where created_at<$1 order by created_at,id limit $2)", v.Cutoff, v.Batch)
-			if err != nil {
-				return nil, err
-			}
-			n, err := res.RowsAffected()
-			if err != nil {
-				return nil, err
-			}
-			if table == "request_logs" {
-				deleted += n
-			}
-			if n < int64(v.Batch) {
-				break
-			}
+	// Each page is a separate transaction. Request bodies and attempts cascade.
+	for {
+		res, err := s.db.ExecContext(ctx, "delete from request_logs where id in (select id from request_logs where created_at<$1 order by created_at,id limit $2)", v.Cutoff, v.Batch)
+		if err != nil {
+			return nil, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		deleted += n
+		if n < int64(v.Batch) {
+			break
 		}
 	}
 	return map[string]int64{"deleted": deleted, "cutoff": v.Cutoff}, nil

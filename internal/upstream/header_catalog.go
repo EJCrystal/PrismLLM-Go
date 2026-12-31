@@ -28,6 +28,8 @@ type headerProfile struct {
 	FetchedAt int64             `json:"fetchedAt"`
 }
 
+const DefaultCodexVersion = "0.180.0"
+
 var profileIDs = []string{"claude", "codex", "google"}
 var profileVersion = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._+-]{0,99}$`)
 var profileFeeds = map[string]string{
@@ -48,9 +50,13 @@ func bundledProfile(id, version string) headerProfile {
 	case "codex":
 		p.Name, p.Source = "Codex", "github:openai/codex"
 		if version == "" {
-			p.Version = "0.165.0"
+			p.Version = DefaultCodexVersion
 		}
-		p.Headers = map[string]string{"User-Agent": "codex_cli_rs/" + p.Version + " (Linux; x86_64)", "version": p.Version, "originator": "codex_cli_rs"}
+		p.Headers = map[string]string{
+			"User-Agent": "codex-tui/" + p.Version + " (Ubuntu 26.4.0; x86_64) VTE/8400 (codex-tui; " + p.Version + ")",
+			"originator": "codex-tui",
+			"version":    p.Version,
+		}
 	case "google":
 		p.Name, p.Source = "Google Gen AI SDK", "npm:@google/genai"
 		if version == "" {

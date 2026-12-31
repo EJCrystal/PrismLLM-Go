@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -145,10 +146,29 @@ func TestGatewayRoundTrip(t *testing.T) {
 		preferred = append(preferred, ch["id"])
 	}
 	g.call("PUT", "/admin/api/model-routes", fields{"modelId": "alias", "preferredChannelIds": preferred, "expectedRevision": 0}, 200)
-	for _, path := range []string{"/v1/models", "/v1beta/models"} {
-		if !bytes.Contains(g.call("GET", path, nil, 200), []byte("alias")) {
-			t.Fatalf("alias missing from %s", path)
-		}
+	g.create("channels", fields{"name": "native Gemini", "credential": "provider-test", "enabled": true,
+		"baseUrl": upstream.URL, "protocols": []string{"gemini"}, "models": []string{"gemini-native"}, "requestPassthrough": true})
+	var openAI struct {
+		Data []struct{ ID string }
+	}
+	if err := json.Unmarshal(g.call("GET", "/v1/models", nil, 200), &openAI); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, item := range openAI.Data {
+		ids = append(ids, item.ID)
+	}
+	if want := []string{"alias", "gemini-native"}; !slices.Equal(ids, want) {
+		t.Fatalf("/v1/models = %v, want %v", ids, want)
+	}
+	var gemini struct {
+		Models []struct{ Name string }
+	}
+	if err := json.Unmarshal(g.call("GET", "/v1beta/models", nil, 200), &gemini); err != nil {
+		t.Fatal(err)
+	}
+	if len(gemini.Models) != 1 || gemini.Models[0].Name != "models/gemini-native" {
+		t.Fatalf("/v1beta/models = %+v, want only models/gemini-native", gemini.Models)
 	}
 	msg := []fields{{"role": "user", "content": "hi"}}
 	for _, turn := range []struct {
@@ -194,7 +214,7 @@ func TestGatewayRoundTrip(t *testing.T) {
 	if sockets.Load() != 1 {
 		t.Fatal("continuation opened another connection")
 	}
-	for _, path := range []string{"me", "channels", "client-keys", "model-routes", "request-logs", "channel-health", "usage-report", "routing/live", "occupancy", "request-logs/filter-options", "request-log-retention", "model-prices", "model-default-prices", "web-search-settings", "system-prompt-settings", "key-auto-disable-settings", "model-test-settings", "upstream-request-settings", "upstream-model-sync-settings", "egress-proxies", "audit-logs"} {
+	for _, path := range []string{"me", "channels", "client-keys", "model-routes", "request-logs", "channel-health", "usage-report", "routing/live", "occupancy", "request-logs/filter-options", "request-log-retention", "model-prices", "model-default-prices", "system-prompt-settings", "key-auto-disable-settings", "model-test-settings", "upstream-request-settings", "upstream-model-sync-settings", "egress-proxies", "audit-logs"} {
 		g.call("GET", "/admin/api/"+path, nil, 200)
 	}
 	g.call("POST", "/admin/api/client-keys/"+client["id"].(string)+"/revoke", nil, 200)

@@ -67,7 +67,7 @@ async function save(): Promise<void> {
 
 async function cleanup(): Promise<void> {
   if (cleaning.value || saving.value || daysChanged.value) return
-  if (!window.confirm(`确定删除超过 ${props.policy.retentionDays} 天的请求日志、正文和脱敏统计吗？此操作无法撤销，每日额度账本不受影响。`)) return
+  if (!window.confirm(`确定删除超过 ${props.policy.retentionDays} 天的请求日志和正文吗？此操作无法撤销，每日额度账本不受影响。`)) return
   cleaning.value = true
   try {
     const result = await api.cleanupRequestLogs()
@@ -101,12 +101,11 @@ async function cleanup(): Promise<void> {
             {{ option.label }}
           </option>
         </select>
-        <small>仅影响新请求；上限越高，可能占用越多数据库空间。开启脱敏后，保存的是替换占位符后的正文。</small>
+        <small>仅影响新请求；上限越高，可能占用越多数据库空间。</small>
       </label>
 
       <div class="callout warning">
-        正文可能包含提示词、个人信息和业务秘密，数据库中以 gzip 压缩后的二进制保存（不是加密，旧记录仍兼容读取）。开启脱敏后，请求正文日志会保存替换后的版本；关闭脱敏时仍保存原始正文。此开关不采集 Authorization、Cookie 等请求头或成功响应正文。
-        开启正文记录且请求实际发生脱敏替换时，脱敏前后正文可在日志详情中比对；脱敏前原文仅在 Prism 进程内存中暂存，最长 30 分钟，容量限制或服务重启可能使其提前失效，不会写入数据库。脱敏后的正文仍按上方设置保存。
+        正文可能包含提示词、个人信息和业务秘密，数据库中以 gzip 压缩后的二进制保存（不是加密，旧记录仍兼容读取）。此开关不采集 Authorization、Cookie 等请求头或成功响应正文。
         关闭后仅停止新记录，不补录历史；已保存正文随请求日志一起清理。
       </div>
 
@@ -115,7 +114,7 @@ async function cleanup(): Promise<void> {
         <span class="switch"></span>
         <span>
           <strong>自动清理过期请求日志</strong>
-          <small>清理时一并删除过期日志、请求正文和脱敏统计，每日额度账本不受影响。</small>
+          <small>清理时一并删除过期日志和请求正文，每日额度账本不受影响。</small>
         </span>
       </label>
 
@@ -151,7 +150,7 @@ async function cleanup(): Promise<void> {
       </div>
 
       <div v-if="retentionDays >= 1 && retentionDays < policy.retentionDays" class="callout warning">
-        保留期将从 {{ policy.retentionDays }} 天缩短至 {{ retentionDays }} 天。下次清理会永久删除超过 {{ retentionDays }} 天的日志、正文和脱敏统计。
+        保留期将从 {{ policy.retentionDays }} 天缩短至 {{ retentionDays }} 天。下次清理会永久删除超过 {{ retentionDays }} 天的日志和正文。
       </div>
 
       <div class="retention-manual">

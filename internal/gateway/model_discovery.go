@@ -16,6 +16,7 @@ import (
 	"github.com/EJCrystal/PrismLLM-Go/internal/channel"
 	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
 	"github.com/EJCrystal/PrismLLM-Go/internal/protocol"
+	"github.com/EJCrystal/PrismLLM-Go/internal/upstream"
 )
 
 type discoveryInput struct {
@@ -207,12 +208,12 @@ func (s *Server) fetchProtocolModels(parent context.Context, client *http.Client
 	}
 	base := modelBase(c, p)
 	headers := http.Header{"Accept": []string{"application/json"}}
-	if _, err := s.upstream.Configure(ctx, c, p, headers, nil, nil, ""); err != nil {
+	if _, err := s.upstream.Configure(ctx, c, p, headers, nil, nil, "", false, nil); err != nil {
 		return nil, err
 	}
 	setAuth(headers, c, p, secret)
 	if strings.HasSuffix(base, "/backend-api/codex") {
-		query.Set("client_version", preferText(headers.Get("Version"), "0.165.0"))
+		query.Set("client_version", preferText(headers.Get("Version"), upstream.DefaultCodexVersion))
 	}
 	remaining := int64(2 << 20)
 	for {

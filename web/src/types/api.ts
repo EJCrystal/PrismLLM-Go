@@ -12,6 +12,7 @@ export interface ModelRouteIdentity {
 export interface ModelRouteCredential extends ModelRouteIdentity {
   channelName: string
   credentialName: string
+  credentialState?: ChannelKeyState | null
   upstreamModels: string[]
   protocols: string[]
   selectable: boolean
@@ -20,10 +21,16 @@ export interface ModelRouteCredential extends ModelRouteIdentity {
   routeDisabled: boolean
 }
 
+export interface ModelRouteTarget {
+  channelId: string
+  credentialId?: string
+}
+
 export interface ModelRouteSummary {
   modelId: string
   pinnedChannelId?: string | null
   preferredChannelIds?: string[]
+  preferredTargets?: ModelRouteTarget[]
   availableCount: number
   totalCount: number
   revision: number
@@ -42,12 +49,29 @@ export interface ModelRoutePage {
   limit: number
 }
 
+export interface PreferredChannelInfo {
+  channelId: string
+  channelName: string
+  enabled: boolean
+  totalKeys: number
+  reason?: string | null
+}
+
+export interface ModelRouteEditTarget {
+  channelId: string
+  keyId?: string
+  section: 'keys' | 'routing' | 'models' | 'protocols'
+  modelId: string
+}
+
 export interface ModelRouteDetail {
   modelId: string
   revision: number
   effectiveRevision?: number | null
   pinnedChannelId?: string | null
   preferredChannelIds?: string[]
+  preferredTargets?: ModelRouteTarget[]
+  preferredChannels?: PreferredChannelInfo[]
   availableCredentials: ModelRouteCredential[]
 }
 
@@ -69,8 +93,9 @@ export interface ModelRouteAccessOptionsResponse {
 
 export interface ModelRoutePinRequest {
   modelId: string
-  pinnedChannelId: string | null
+  pinnedChannelId?: string | null
   preferredChannelIds?: string[]
+  preferredTargets?: ModelRouteTarget[]
   expectedRevision: number
 }
 
@@ -196,6 +221,9 @@ export interface RoutingLiveSnapshot {
 }
 
 export interface RoutingLiveScore {
+  preferredRank?: number | null
+  routeWeight?: number | null
+  quality?: number | null
   total: number
   success: number
   latency: number
@@ -213,10 +241,13 @@ export interface RoutingLiveScore {
   phase?: 'regular' | 'cooldown_fallback'
 }
 
-export type HealthWindow = '24h' | '7d' | '15d' | '30d'
+export type HealthWindow = '15m' | '1h' | '6h' | '24h' | '7d' | '15d' | '30d'
 export type HealthState = 'HEALTHY' | 'WARNING' | 'CRITICAL' | 'UNKNOWN' | 'DISABLED' | 'NO_CREDENTIALS'
+export type HealthFailureKind = 'limited' | 'auth' | 'timeout' | 'server' | 'incomplete' | 'other'
 export interface HealthMetrics {
+  failureKinds?: Partial<Record<HealthFailureKind, number>>
   attempts: number; successes: number; failures: number; excluded: number; successRate: number | null
+  outputLimited?: number
   firstTokenSamples: number; p50FirstTokenMs: number | null; p95FirstTokenMs: number | null
   p50TotalMs: number | null; p95TotalMs: number | null
   outputTokensPerSecond: number | null; throughputSamples: number
@@ -242,11 +273,31 @@ export interface ChannelHealthReport {
   channels: ChannelHealthSummary[]
 }
 export interface HealthBreakdown { id: string; name: string; metrics: HealthMetrics }
+export interface HealthLogFilter {
+  channelId: string
+  channelName: string
+  from: number
+  to: number
+  code?: string
+  model?: string
+  keyId?: string
+  logId?: number
+}
+export interface HealthCooldownEvent {
+  at: number
+  scope: 'channel' | 'key' | 'candidate'
+  cleared: boolean
+  keyName?: string | null
+  model?: string | null
+  reason?: string | null
+}
 export interface ChannelHealthDetail {
   report: ChannelHealthReport
-  trend: { from: number; to: number; metrics: HealthMetrics }[]
+  trend: { from: number; to: number; metrics: HealthMetrics; requests: number; failoverRate: number | null }[]
   byModel: HealthBreakdown[]; byProtocol: HealthBreakdown[]; byKey: HealthBreakdown[]
+  byModelKey: (HealthBreakdown & { model: string; keyId: string | null })[]
   errors: { code: string; count: number; lastAt: number }[]
+  cooldownEvents: HealthCooldownEvent[]
   availability: { keyId: string; keyName: string; model: string; state: string; reason: string | null; until: number | null; cooldownScope?: string | null }[]
 }
 
@@ -624,6 +675,9 @@ export interface ClientKeyQuotaUsage {
   dailyRequests: number
   concurrentRequests: number
   currentMinuteRequests: number
+  sampledAt?: number
+  periodStart?: number
+  nextResetAt?: number
 }
 
 export interface ChannelKeyOccupancy {
@@ -678,6 +732,7 @@ export interface ClientKeyChannelKeysScope {
 
 /** 同维度取并集，三个维度取交集；模型 ID 精确匹配。 */
 export interface ClientKeyAccessPolicy {
+  strictPassthrough?: boolean
   channels: ClientKeyIdScope
   channelKeys: ClientKeyChannelKeysScope
   models: ClientKeyIdScope
@@ -748,6 +803,9 @@ export interface UsageCosts {
 }
 
 export interface UsageTotal extends UsageDimensions, UsageCosts {
+  pricedRequests?: number
+  unpricedRequests?: number
+  unknownUsageRequests?: number
   activeClientKeys: number
   failovers: number
   avgFirstTokenMs: number | null
@@ -759,6 +817,7 @@ export interface UsageTotal extends UsageDimensions, UsageCosts {
 }
 
 export interface UsageGroup extends UsageDimensions, UsageCosts {
+  costCoverageComplete?: boolean
   id: string
   name: string | null
   failovers: number
@@ -767,6 +826,8 @@ export interface UsageGroup extends UsageDimensions, UsageCosts {
 }
 
 export interface UsageTrend extends UsageDimensions, UsageCosts {
+  missingCosts?: number
+  costCoverageComplete?: boolean
   bucketStart: number
 }
 
@@ -907,9 +968,11 @@ export interface RequestLog {
   cachedWriteTokens: number | null
   reasoningTokens: number | null
   reasoningEffort: string | null
+  reasoningMode?: string | null
   totalTokens: number | null
   usageKnown: boolean
   costAmount: string | null
+  partialCost?: boolean
   costCurrency: string | null
   inputPricePerMillion: string | null
   outputPricePerMillion: string | null
@@ -930,13 +993,6 @@ export interface RequestLog {
   requestBodySizeExact: boolean
   requestBodyCaptured: boolean
   requestBodyTruncated: boolean
-  redactionComparisonAvailable: boolean
-}
-
-export interface RedactionBodyComparison {
-  before: string
-  after: string
-  expiresAt: number
 }
 
 export interface RequestLogAttempt {
@@ -961,6 +1017,29 @@ export interface RequestLogAttempt {
   skipReason?: string | null
   failoverFromIndex?: number | null
   failoverReason?: string | null
+  forwardingMode?: string | null
+  modelRewritten?: boolean | null
+  forwarding?: {
+    transport: string; queryHandling: string; bodyHandling: string
+    forwardedHeaders?: number; filteredHeaders?: number; systemPromptApplied?: boolean; overridesConfigured?: boolean
+  }
+  outputLimitReached?: boolean
+  billing?: {
+    inputTokens: number | null
+    outputTokens: number | null
+    cachedTokens: number | null
+    cachedWriteTokens: number | null
+    totalTokens: number | null
+    costUsd: string | null
+    pricingMode: string | null
+    inputRate: string | null
+    outputRate: string | null
+    cachedRate: string | null
+    writeRate: string | null
+    perRequestPrice: string | null
+    tiersJson?: string | null
+    source?: string | null
+  } | null
 }
 
 export interface ChannelModel {
@@ -1138,38 +1217,6 @@ export interface NotificationDeliveryPageOptions {
 export interface NotificationTestResponse {
   deliveryId: string
   eventId: string
-}
-
-export type WebSearchApiKeySource = 'settings' | 'environment' | 'none'
-export type WebSearchBaseUrlSource = 'settings' | 'environment' | 'none'
-export type WebSearchSettingsSource = 'settings' | 'environment'
-
-export interface WebSearchSettings {
-  enabled: boolean
-  provider: string
-  apiKeySet: boolean
-  apiKeySource: WebSearchApiKeySource
-  apiKeyUnreadable: boolean
-  baseUrl: string | null
-  baseUrlSource: WebSearchBaseUrlSource
-  maxResults: number
-  timeoutMs: number
-  maxRounds: number
-  maxPageChars: number
-  source: WebSearchSettingsSource
-  updatedAt: number
-}
-
-export interface WebSearchSettingsRequest {
-  enabled: boolean
-  provider: string
-  apiKey?: string
-  clearApiKey?: boolean
-  baseUrl?: string | null
-  maxResults: number
-  timeoutMs: number
-  maxRounds: number
-  maxPageChars: number
 }
 
 export interface ChannelModelTestRequest {
@@ -1481,6 +1528,17 @@ export interface RequestLogPageOptions extends PageOptions {
   from?: number | null
   to?: number | null
   q?: string
+  logId?: number
+  requestId?: string
+  traceId?: string
+  clientKeyId?: string
+  upstreamModel?: string
+  protocol?: string
+  errorCode?: string
+  failedAttemptChannel?: string
+  attemptError?: string
+  attemptModel?: string
+  attemptKeyId?: string
   channelId?: string
   model?: string
   httpStatus?: string
@@ -1494,6 +1552,7 @@ export interface RequestLogFilterOptions {
 }
 
 export interface UsageReportQuery {
+  summaryOnly?: boolean
   from: number
   to: number
   clientKeyId?: string | null
@@ -1501,171 +1560,4 @@ export interface UsageReportQuery {
   model?: string | null
   protocol?: string | null
   timezoneOffsetMinutes?: number
-}
-
-export interface RedactionRule {
-  kind: string
-  prefix: string
-  regex: string
-}
-
-export interface RedactionKindInfo {
-  id: string
-  label: string
-  group: string
-}
-
-export interface RedactionCategoryInfo {
-  id: string
-  label: string
-  defaultOn: boolean
-}
-
-export type RedactionAction = 'mask' | 'warn' | 'block'
-
-export interface RedactionSettings {
-  enabled: boolean
-  secretsEnabled: boolean
-  personalEnabled: boolean
-  categories: Record<string, boolean>
-  action: RedactionAction
-  actions: Record<string, RedactionAction>
-  customWords: string[]
-  customWordsCaseInsensitive: boolean
-  customWordsWhole: boolean
-  allowlist: string[]
-  rules: RedactionRule[]
-  updatedAt: number
-  kinds: RedactionKindInfo[]
-  categoryOptions: RedactionCategoryInfo[]
-  requestBodyLoggingEnabled?: boolean
-}
-
-export interface UpdateRedactionSettingsRequest {
-  enabled: boolean
-  secretsEnabled: boolean
-  personalEnabled: boolean
-  categories: Record<string, boolean>
-  action: RedactionAction
-  actions: Record<string, RedactionAction>
-  customWords: string[]
-  customWordsCaseInsensitive: boolean
-  customWordsWhole: boolean
-  allowlist: string[]
-  rules: RedactionRule[]
-}
-
-export type RedactionPreviewMode = 'text' | 'json'
-
-export interface RedactionPreviewRequest {
-  text: string
-  mode?: RedactionPreviewMode
-  settings?: UpdateRedactionSettingsRequest
-}
-
-export interface RedactionPreviewHit {
-  kind: string
-  placeholder: string
-  action: RedactionAction
-  count: number
-  values?: string[]
-}
-
-export interface RedactionPreview {
-  maskedText: string
-  restoredText: string
-  hits: RedactionPreviewHit[]
-  blocked: boolean
-  unrecoveredPlaceholders?: string[]
-}
-
-export interface RedactionKindCount {
-  kind: string
-  count: number
-}
-
-export interface RedactionGroupCount {
-  id: string | null
-  name: string
-  requests: number
-  maskedCount: number
-}
-
-export interface RedactionDailyPoint {
-  bucketStart: number
-  requests: number
-  maskedCount: number
-  warnedCount?: number
-  blockedRequests?: number
-}
-
-export interface RedactionValue {
-  placeholder: string
-  kind: string
-  count: number
-  restoredCount: number
-  lastSeenAt: number
-  requestCount?: number
-  unrecoveredRequests?: number
-}
-
-export interface RedactionStats {
-  from: number
-  to: number
-  days: number
-  requests: number
-  maskedCount: number
-  warnedCount: number
-  distinctValues: number
-  restoredCount: number
-  unrecoveredCount: number
-  blockedRequests: number
-  byKind: RedactionKindCount[]
-  byModel: RedactionGroupCount[]
-  byClientKey: RedactionGroupCount[]
-  daily: RedactionDailyPoint[]
-  topValues: RedactionValue[]
-  hourly?: RedactionDailyPoint[]
-  availableModels?: string[]
-  availableClientKeys?: RedactionGroupCount[]
-}
-
-export interface RedactionHitComparisonValue {
-  before: string
-  truncated?: boolean
-}
-
-export interface RedactionHitComparison {
-  placeholder: string
-  kind: string
-  values: RedactionHitComparisonValue[]
-  expiresAt: number
-}
-
-export interface RedactionRequestHit {
-  placeholder: string
-  kind: string
-  action: string
-  requestCount: number
-  restoredCount: number
-  comparisonAvailable?: boolean
-}
-
-export interface RedactionRequest {
-  id: number
-  requestId: string
-  createdAt: number
-  clientKeyId: string | null
-  clientKeyName: string | null
-  modelAlias: string
-  protocol: string
-  hitCount: number
-  maskedCount: number
-  warnedCount: number
-  restoredCount: number
-  unrecoveredCount: number
-  blocked: boolean
-  kinds: Record<string, number>
-  hits: RedactionRequestHit[]
-  redactionComparisonAvailable: boolean
 }

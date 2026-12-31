@@ -11,10 +11,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/EJCrystal/PrismLLM-Go/internal/admin"
 	"github.com/EJCrystal/PrismLLM-Go/internal/channel"
 	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
 	"github.com/EJCrystal/PrismLLM-Go/internal/notification"
-	"github.com/EJCrystal/PrismLLM-Go/internal/routing"
 	"github.com/EJCrystal/PrismLLM-Go/internal/store"
 )
 
@@ -45,13 +45,59 @@ type channelKeyRequest struct {
 	legacy                                     bool
 }
 
+func channelRevisionConflict() error {
+	return channel.Issue{Status: 409, Code: "channel_models_changed", Message: "渠道配置已变更，请刷新后重试"}
+}
+
+func (s *Server) setChannelEnabled(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Enabled                      *bool
+		ExpectedModelMappingRevision *int64
+	}
+	if !httpapi.Decode(w, r, &input) {
+		return
+	}
+	if input.Enabled == nil || input.ExpectedModelMappingRevision == nil || *input.ExpectedModelMappingRevision < 0 {
+		httpapi.Fail(w, 400, "invalid_channel", "必须提交启用状态和非负渠道版本")
+		return
+	}
+	id := r.PathValue("id")
+	admin.Audit(r, "channel.update", "channel", id, fields{"enabled": *input.Enabled})
+	ctx := r.Context()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if channel.WriteError(w, err) {
+		return
+	}
+	defer tx.Rollback()
+	var enabled bool
+	var revision int64
+	err = tx.QueryRowContext(ctx, "SELECT enabled,model_mapping_revision FROM channels WHERE id=$1 AND kind='custom' FOR UPDATE", id).Scan(&enabled, &revision)
+	if channel.WriteError(w, err) {
+		return
+	}
+	if revision != *input.ExpectedModelMappingRevision {
+		channel.WriteError(w, channelRevisionConflict())
+		return
+	}
+	if enabled != *input.Enabled {
+		_, err = tx.ExecContext(ctx, "UPDATE channels SET enabled=$2,model_mapping_revision=model_mapping_revision+1,updated_at=$3 WHERE id=$1", id, *input.Enabled, time.Now().UnixMilli())
+		if channel.WriteError(w, err) {
+			return
+		}
+	}
+	if channel.WriteError(w, tx.Commit()) {
+		return
+	}
+	s.respondChannel(w, r, id, http.StatusOK)
+}
+
 func mergeChannel(c *channel.Channel, req channelRequest) error {
 	c.Name, c.BaseURL = req.Name, strings.TrimSpace(req.BaseURL)
 	if !httpapi.ValidName(c.Name) || !channel.ValidBaseURL(c.BaseURL) {
 		return channel.Invalid("渠道名称或基础地址无效")
 	}
 	if req.ExpectedModelMappingRevision != nil && *req.ExpectedModelMappingRevision != c.ModelMappingRevision {
-		return channel.Issue{Status: 409, Code: "channel_models_changed", Message: "模型目录已变更，请刷新后重试"}
+		return channelRevisionConflict()
 	}
 	if req.Enabled != nil {
 		c.Enabled = *req.Enabled
@@ -191,31 +237,37 @@ func (s *Server) saveChannel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	c, err := channel.Lock(ctx, tx, id)
-	if channel.WriteError(w, err) || channel.WriteError(w, mergeChannel(&c, req)) {
+	previous, err := channel.Lock(ctx, tx, id)
+	if channel.WriteError(w, err) {
+		return
+	}
+	c := previous
+	if channel.WriteError(w, mergeChannel(&c, req)) {
 		return
 	}
 	mappings, err := normalizeMappings(c, req)
 	if channel.WriteError(w, err) {
 		return
 	}
-	resetIDs, err := s.writeChannel(ctx, tx, c, req, mappings, status == 201)
+	resetIDs, err := s.writeChannel(ctx, tx, c, req, mappings, status == 201, !reflect.DeepEqual(previous, c))
 	if channel.WriteError(w, err) || channel.WriteError(w, tx.Commit()) {
 		return
 	}
 	for _, keyID := range resetIDs {
-		if channel.WriteError(w, routing.ClearCooldown(ctx, s.db, id, keyID, "")) {
+		if channel.WriteError(w, s.routing.ClearCooldown(ctx, id, keyID, "")) {
 			return
 		}
 	}
 	s.respondChannel(w, r, id, status)
 }
 
-func (s *Server) writeChannel(ctx context.Context, tx *sql.Tx, c channel.Channel, req channelRequest, mappings []channel.Model, creating bool) ([]string, error) {
+func (s *Server) writeChannel(ctx context.Context, tx *sql.Tx, c channel.Channel, req channelRequest, mappings []channel.Model, creating, configChanged bool) ([]string, error) {
 	if req.EgressProxies != nil {
-		if err := s.importEgress(ctx, tx, c.ID, req.EgressProxies, req.Keys, creating); err != nil {
+		changed, err := s.importEgress(ctx, tx, c.ID, req.EgressProxies, req.Keys, creating)
+		if err != nil {
 			return nil, err
 		}
+		configChanged = configChanged || changed
 	}
 	auth, _ := json.Marshal(c.ProtocolAuthTypes)
 	urls, _ := json.Marshal(c.ProtocolBaseURLs)
@@ -230,9 +282,11 @@ func (s *Server) writeChannel(ctx context.Context, tx *sql.Tx, c channel.Channel
 		return nil, err
 	}
 	if req.Quota != nil {
-		if err := s.writeQuota(ctx, tx, c.ID, "", &c.Quota, *req.Quota); err != nil {
+		changed, err := s.writeQuota(ctx, tx, c.ID, "", &c.Quota, *req.Quota)
+		if err != nil {
 			return nil, err
 		}
+		configChanged = configChanged || changed
 	}
 	names := make([]string, 0, len(mappings))
 	for _, m := range mappings {
@@ -242,20 +296,28 @@ func (s *Server) writeChannel(ctx context.Context, tx *sql.Tx, c channel.Channel
 		if err := replaceMappings(ctx, tx, c.ID, mappings, names); err != nil {
 			return nil, err
 		}
+		configChanged = true
 	}
 	keys := req.Keys
 	if len(keys) > 0 && req.Credential != "" {
 		return nil, channel.Invalid("keys 与 credential 不能同时提交")
 	}
-	if keys == nil || creating && len(keys) == 0 {
+	if keys == nil {
 		if req.Credential == "" && (len(c.Keys) == 0 || req.Models == nil && req.ModelMappings == nil) {
-			return nil, nil
+			if creating {
+				return nil, channel.Invalid("渠道至少需要一个密钥")
+			}
+			return nil, updateChannelRevision(ctx, tx, c.ID, configChanged)
 		}
 		if len(c.Keys) > 1 {
 			return nil, channel.Invalid("渠道已配置多个密钥，请显式提交 keys")
 		}
 		k := channelKeyRequest{Name: "默认密钥", Credential: req.Credential, Models: names, legacy: true}
 		if len(c.Keys) == 1 {
+			if len(mappings) == 0 && (req.Models != nil || req.ModelMappings != nil) && req.Credential == "" &&
+				(c.Keys[0].AutoSyncModels || req.ExpectedModelMappingRevision != nil) {
+				return nil, channel.Invalid("清空模型目录时请显式提交密钥配置。如需停用，请使用渠道开关")
+			}
 			k.ID, k.Name = c.Keys[0].ID, c.Keys[0].Name
 			if req.Models == nil && req.ModelMappings == nil {
 				k.Models = c.Keys[0].Models
@@ -299,7 +361,15 @@ func (s *Server) writeChannel(ctx context.Context, tx *sql.Tx, c channel.Channel
 			resetIDs = append(resetIDs, old.ID)
 		}
 	}
-	return resetIDs, nil
+	return resetIDs, updateChannelRevision(ctx, tx, c.ID, true)
+}
+
+func updateChannelRevision(ctx context.Context, tx *sql.Tx, id string, changed bool) error {
+	if !changed {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, "UPDATE channels SET model_mapping_revision=model_mapping_revision+1 WHERE id=$1", id)
+	return err
 }
 
 func replaceMappings(ctx context.Context, tx *sql.Tx, id string, mappings []channel.Model, names []string) error {
@@ -315,8 +385,7 @@ func replaceMappings(ctx context.Context, tx *sql.Tx, id string, mappings []chan
 			return err
 		}
 	}
-	_, err := tx.ExecContext(ctx, "UPDATE channels SET model_mapping_revision=model_mapping_revision+1 WHERE id=$1", id)
-	return err
+	return nil
 }
 
 func (s *Server) writeChannelKey(ctx context.Context, tx *sql.Tx, channelID string, models []string, k channel.Key, req channelKeyRequest) (bool, error) {
@@ -424,7 +493,7 @@ func (s *Server) writeChannelKey(ctx context.Context, tx *sql.Tx, channelID stri
 		return false, err
 	}
 	if req.Quota != nil {
-		if err := s.writeQuota(ctx, tx, channelID, k.ID, k.Quota, *req.Quota); err != nil {
+		if _, err := s.writeQuota(ctx, tx, channelID, k.ID, k.Quota, *req.Quota); err != nil {
 			return false, err
 		}
 	}
@@ -455,43 +524,61 @@ func (s *Server) deleteChannel(w http.ResponseWriter, r *http.Request) {
 		httpapi.Fail(w, 404, "channel_not_found", "渠道不存在")
 		return
 	}
-	if channel.WriteError(w, routing.ClearCooldown(r.Context(), s.db, id, "", "")) {
+	if channel.WriteError(w, s.routing.ClearCooldown(r.Context(), id, "", "")) {
 		return
 	}
 	w.WriteHeader(204)
 }
 
 func (s *Server) clearChannelCooldown(w http.ResponseWriter, r *http.Request) {
+	const action = "channel.cooldown.clear"
+	id := r.PathValue("id")
+	admin.Audit(r, action, "channel", id, nil)
+	c, err := channel.Load(r.Context(), s.db, id)
+	if httpapi.ChannelReadError(w, err) {
+		return
+	}
 	var req struct{ Scope, KeyID, UpstreamModel string }
 	if !httpapi.Decode(w, r, &req) {
 		return
 	}
-	c, err := channel.Load(r.Context(), s.db, r.PathValue("id"))
-	if httpapi.ChannelReadError(w, err) {
-		return
-	}
+	req.KeyID = strings.TrimSpace(req.KeyID)
+	req.UpstreamModel = strings.TrimSpace(req.UpstreamModel)
+	var key, model string
 	switch req.Scope {
 	case "channel":
-		req.KeyID, req.UpstreamModel = "", ""
 	case "key", "candidate":
-		if req.KeyID == "" || req.Scope == "candidate" && req.UpstreamModel == "" {
-			httpapi.Fail(w, 400, "missing_cooldown_target", "缺少冷却目标")
+		if req.Scope == "key" && req.KeyID == "" {
+			httpapi.Fail(w, 400, "missing_key_id", "解除密钥冷却需要 keyId")
+			return
+		}
+		if req.Scope == "candidate" && (req.KeyID == "" || req.UpstreamModel == "") {
+			httpapi.Fail(w, 400, "missing_cooldown_target", "解除候选冷却需要 keyId 和 upstreamModel")
 			return
 		}
 		if _, ok := c.Key(req.KeyID); !ok {
 			httpapi.Fail(w, 404, "channel_key_not_found", "渠道密钥不存在")
 			return
 		}
-		if req.Scope == "key" {
-			req.UpstreamModel = ""
+		key = req.KeyID
+		if req.Scope == "candidate" {
+			model = req.UpstreamModel
 		}
 	default:
-		httpapi.Fail(w, 400, "invalid_cooldown_scope", "scope 必须为 channel、key 或 candidate")
+		httpapi.Fail(w, 400, "invalid_cooldown_scope", "scope 仅支持 channel、key、candidate")
 		return
 	}
-	if err := routing.ClearCooldown(r.Context(), s.db, c.ID, req.KeyID, req.UpstreamModel); err != nil {
-		httpapi.Fail(w, 503, "cooldown_persist_failed", "冷却状态持久化失败")
+	if err := s.routing.ClearCooldown(r.Context(), c.ID, key, model); err != nil {
+		httpapi.Fail(w, 503, "cooldown_persist_failed", "冷却状态持久化失败，请重试")
 		return
 	}
-	w.WriteHeader(204)
+	details := fields{"channelId": c.ID, "scope": req.Scope}
+	if req.KeyID != "" {
+		details["keyId"] = req.KeyID
+	}
+	if req.UpstreamModel != "" {
+		details["upstreamModel"] = req.UpstreamModel
+	}
+	admin.Audit(r, action, "channel", id, details)
+	w.WriteHeader(http.StatusNoContent)
 }

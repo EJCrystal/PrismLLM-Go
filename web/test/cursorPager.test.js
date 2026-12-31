@@ -13,6 +13,33 @@ function deferred() {
 }
 
 describe('cursorPager: 游标分页并发安全', () => {
+  it('刷新返回后拒绝提交时保留已加载记录及下一页游标', async () => {
+    const refreshPage = deferred()
+    const requests = []
+    const pager = createCursorPager({
+      pageSize: 2,
+      fetchPage: async (options) => {
+        requests.push(options)
+        if (requests.length === 1) return [{ id: 10 }, { id: 9 }, { id: 8 }]
+        if (requests.length === 2) return refreshPage.promise
+        return [{ id: 8 }]
+      },
+    })
+
+    await pager.load()
+    const previous = pager.items.value
+    let accept = true
+    const refreshing = pager.load(() => accept)
+    accept = false
+    refreshPage.resolve([{ id: 11 }])
+
+    assert.equal(await refreshing, false)
+    assert.equal(pager.items.value, previous)
+    assert.equal(pager.hasMore.value, true)
+    assert.equal(await pager.loadMore(), true)
+    assert.deepEqual(requests.at(-1), { limit: 3, beforeId: 9 })
+  })
+
   it('刷新会丢弃刷新前尚未完成的加载更多响应', async () => {
     const stalePage = deferred()
     const calls = []

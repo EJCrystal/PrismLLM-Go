@@ -272,35 +272,12 @@ describe('channelForm: 渠道保存请求体', () => {
     assert.equal('weight' in result.keys[0], false)
   })
 
-  it('启停渠道时保留渠道 Anthropic 鉴权类型', () => {
-    const channel = {
-      name: 'anthropic',
-      baseUrl: 'https://api.anthropic.com/v1',
-      authType: 'anthropic',
-      protocols: ['messages', 'chat_completions', 'responses'],
-      enabled: true,
-    }
-
-    assert.deepEqual(buildChannelTogglePayload(channel, false), {
-      name: 'anthropic',
-      baseUrl: 'https://api.anthropic.com/v1',
-      authType: 'anthropic',
-      protocols: ['messages', 'chat_completions', 'responses'],
+  it('启停渠道只提交状态与版本', () => {
+    assert.deepEqual(buildChannelTogglePayload({ modelMappingRevision: 7, authType: 'anthropic' }, false), {
       enabled: false,
+      expectedModelMappingRevision: 7,
     })
-  })
-
-  it('启停渠道时不重写按协议基础地址，避免旧列表覆盖服务端配置', () => {
-    const channel = {
-      name: 'anyrouter',
-      baseUrl: 'https://anyrouter.top/v1',
-      authType: 'bearer',
-      protocolAuthTypes: {},
-      protocolBaseUrls: { gemini: 'https://anyrouter.top/v1beta' },
-      protocols: ['chat_completions', 'gemini'],
-      enabled: true,
-    }
-    assert.equal('protocolBaseUrls' in buildChannelTogglePayload(channel, false), false)
+    assert.deepEqual(buildChannelTogglePayload({}, true), { enabled: true, expectedModelMappingRevision: 0 })
   })
 
   it('探测协议时保留已有优先级并追加新协议', () => {

@@ -209,7 +209,7 @@ func (s *Server) writeEgress(ctx context.Context, tx *sql.Tx, req egressRequest,
 			if err != nil {
 				return old, err
 			}
-			if shared || old.origin != origin {
+			if shared || old.origin != origin || req.ExpectedRevision != nil && *req.ExpectedRevision != old.Revision {
 				return old, invalidProxy("共享代理请在系统配置的出口代理池中修改")
 			}
 		}
@@ -226,28 +226,31 @@ var proxyIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,36}$`)
 
 // Import inline proxies from older consoles into the shared pool. A colliding
 // ID on a newly created channel must never retarget another channel's keys.
-func (s *Server) importEgress(ctx context.Context, tx *sql.Tx, channelID string, proxies []egressRequest, keys []channelKeyRequest, creating bool) error {
+func (s *Server) importEgress(ctx context.Context, tx *sql.Tx, channelID string, proxies []egressRequest, keys []channelKeyRequest, creating bool) (bool, error) {
 	imported := map[string]string{}
 	names := map[string]bool{}
 	ids := []string{}
+	changed := false
 	for _, req := range proxies {
 		original := req.ID
 		if original == "" || len(original) > 36 || len(proxies) > 100 || imported[original] != "" || names[req.Name] {
-			return invalidProxy("出口代理 ID 或名称无效或重复")
+			return false, invalidProxy("出口代理 ID 或名称无效或重复")
 		}
 		names[req.Name] = true
 		old, err := scanEgress(tx.QueryRowContext(ctx, egressSelect+" FOR UPDATE", original))
 		var issue channel.Issue
 		if err != nil && (!errors.As(err, &issue) || issue.Status != 404) {
-			return err
+			return false, err
 		}
 		if creating && old.ID != "" || !proxyIDPattern.MatchString(original) {
 			req.ID = store.NewID()
 			old = egressProxy{}
 		}
-		if _, err := s.writeEgress(ctx, tx, req, old, channelID); err != nil {
-			return err
+		proxy, err := s.writeEgress(ctx, tx, req, old, channelID)
+		if err != nil {
+			return false, err
 		}
+		changed = changed || old.ID == "" || proxy.Revision != old.Revision
 		imported[original] = req.ID
 		ids = append(ids, req.ID)
 	}
@@ -257,12 +260,16 @@ func (s *Server) importEgress(ctx context.Context, tx *sql.Tx, channelID string,
 		}
 		id, ok := imported[k.EgressProxyID]
 		if !ok {
-			return invalidProxy("密钥绑定的出口代理不存在于当前渠道")
+			return false, invalidProxy("密钥绑定的出口代理不存在于当前渠道")
 		}
 		keys[i].EgressProxyID = id
 	}
-	_, err := tx.ExecContext(ctx, "UPDATE channel_egress_proxies SET origin_channel_id=NULL WHERE origin_channel_id=$1 AND NOT(id=ANY($2::varchar[]))", channelID, ids)
-	return err
+	result, err := tx.ExecContext(ctx, "UPDATE channel_egress_proxies SET origin_channel_id=NULL WHERE origin_channel_id=$1 AND NOT(id=ANY($2::varchar[]))", channelID, ids)
+	if err != nil {
+		return false, err
+	}
+	detached, err := result.RowsAffected()
+	return changed || detached > 0, err
 }
 
 func (s *Server) deleteEgress(w http.ResponseWriter, r *http.Request) {

@@ -3,6 +3,8 @@
 web/node_modules
 web/dist
 data
+/internal/gateway/data/
 /prismllm
 !cmd/prismllm
 *.test
+/internal/usage/testdata/usage-v1/

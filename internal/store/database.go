@@ -2,6 +2,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"embed"
@@ -14,14 +15,20 @@ import (
 	"strings"
 	"time"
 
+	"github.com/EJCrystal/PrismLLM-Go/internal/config"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
-//go:embed migration/*.sql
+//go:embed migration/*.sql legacy/*.sql
 var migrations embed.FS
 
 func Open(ctx context.Context, address, user, password string) (*sql.DB, error) {
+	poolSize, err := config.DatabasePoolSize()
+	if err != nil {
+		return nil, err
+	}
 	address = strings.TrimPrefix(address, "jdbc:")
 	u, err := url.Parse(address)
 	if err != nil || (u.Scheme != "postgresql" && u.Scheme != "postgres") {
@@ -35,8 +42,8 @@ func Open(ctx context.Context, address, user, password string) (*sql.DB, error) 
 		return nil, errors.New("invalid PostgreSQL connection settings")
 	}
 	db := stdlib.OpenDB(*cfg)
-	db.SetMaxOpenConns(30)
-	db.SetMaxIdleConns(10)
+	db.SetMaxOpenConns(poolSize)
+	db.SetMaxIdleConns(min(2, poolSize))
 	db.SetConnMaxIdleTime(5 * time.Minute)
 	if err = Migrate(ctx, db); err != nil {
 		db.Close()
@@ -127,7 +134,9 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		sum := checksum(sqlText)
 		if prev, ok := applied[m.version]; ok {
 			if prev != sum {
-				return fmt.Errorf("migration checksum mismatch: %s", m.name)
+				if err = reconcileMigration(ctx, tx, m, prev, sum, sqlText); err != nil {
+					return err
+				}
 			}
 			delete(applied, m.version)
 			continue
@@ -147,4 +156,25 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("database contains unknown migration V%d", v)
 	}
 	return tx.Commit()
+}
+
+// The first Go release shipped a shorter V107. Apply the remaining upstream DDL
+// before recording the canonical checksum. Both changes roll back together.
+func reconcileMigration(ctx context.Context, tx *sql.Tx, m script, previous, canonical int32, sqlText []byte) error {
+	if m.version != 107 {
+		return fmt.Errorf("migration checksum mismatch: %s", m.name)
+	}
+	legacy, err := migrations.ReadFile("legacy/" + m.name)
+	if err != nil {
+		return err
+	}
+	remaining, matches := bytes.CutPrefix(sqlText, legacy)
+	if previous != checksum(legacy) || !matches || len(bytes.TrimSpace(remaining)) == 0 {
+		return fmt.Errorf("migration checksum mismatch: %s", m.name)
+	}
+	if _, err = tx.ExecContext(ctx, string(remaining)); err != nil {
+		return fmt.Errorf("complete legacy migration %s: %w", m.name, err)
+	}
+	_, err = tx.ExecContext(ctx, "update flyway_schema_history set checksum=$1 where version=$2 and checksum=$3", canonical, strconv.Itoa(m.version), previous)
+	return err
 }

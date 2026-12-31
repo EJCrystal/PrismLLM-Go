@@ -1,3 +1,4 @@
+import { shallowRef } from 'vue'
 import { api } from '../api'
 import type { RuntimeOccupancy } from '../types/api'
 
@@ -10,6 +11,8 @@ interface Subscriber {
   connection: (connected: boolean) => void
 }
 
+export const adminConnection = shallowRef<'idle' | 'connecting' | 'connected'>('idle')
+
 const subscribers = new Set<Subscriber>()
 let source: EventSource | null = null
 let connected = false
@@ -19,6 +22,7 @@ let lastSessionCheck = 0
 
 function updateConnection(value: boolean): void {
   connected = value
+  adminConnection.value = value ? 'connected' : source ? 'connecting' : 'idle'
   for (const subscriber of subscribers) subscriber.connection(value)
 }
 
@@ -41,6 +45,7 @@ function startConnection(): void {
   if (source || blocked || !subscribers.size || document.hidden || typeof EventSource === 'undefined') return
   const connection = new EventSource('/admin/api/events', { withCredentials: true })
   source = connection
+  adminConnection.value = 'connecting'
   const alive = () => {
     clearTimeout(watchdog)
     watchdog = setTimeout(() => {

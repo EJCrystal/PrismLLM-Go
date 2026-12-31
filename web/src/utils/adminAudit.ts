@@ -13,7 +13,8 @@ const activeActionLabels: Record<string, string> = {
   'account.avatar.update': '更新管理员头像',
   'account.password.update': '修改管理员密码',
   'model_route.update': '更新模型路由',
-  'model_route.pin.update': '更新模型首选渠道',
+  'model_route.pin.update': '更新模型首选顺序',
+  'model_route.credential_policy.update': '更新模型密钥路由策略',
   'model_routing_settings.update': '更新模型调度设置',
   'model_routing_policy.update': '更新模型调度策略',
   'model_route_profile.create': '创建路由规则组',
@@ -45,6 +46,7 @@ const activeActionLabels: Record<string, string> = {
   'client_key.delete': '删除调用方密钥',
   'client_key.rotate': '轮换调用方密钥',
   'client_key.revoke': '撤销调用方密钥',
+  'websocket.disconnect': '断开 Responses WebSocket 连接',
   'model_price.create': '创建模型单价',
   'model_price.batch': '批量套用模型单价',
   'model_price.update': '更新模型单价',
@@ -55,7 +57,6 @@ const activeActionLabels: Record<string, string> = {
   'model_test_settings.update': '更新模型测试设置',
   'upstream_request_settings.update': '更新上游请求配置',
   'system_prompt_settings.update': '更新系统提示词配置',
-  'redaction.settings.update': '更新请求脱敏设置',
   'notification.settings.update': '更新通知全局设置',
   'notification.target.create': '创建通知目标',
   'notification.target.update': '更新通知目标',
@@ -69,9 +70,10 @@ const activeActionLabels: Record<string, string> = {
   'request_body_compression.resume': '继续历史请求正文压缩',
 }
 
-/** 历史 OAuth / Antigravity 及已移除出口代理白名单的审计动作文案（仅用于回显旧日志，不再出现在筛选下拉中）。 */
+/** 历史 OAuth / Antigravity 及已移除功能的审计动作文案（仅用于回显旧日志，不再出现在筛选下拉中）。 */
 const legacyActionLabels: Record<string, string> = {
   'channel_egress_settings.update': '更新渠道出口白名单',
+  'redaction.settings.update': '更新请求脱敏设置',
   'oauth_provider.enabled.update': '切换订阅提供商启停',
   'oauth_provider.model_mappings.update': '更新订阅提供商共享模型映射',
   'oauth_account.login.start': '发起订阅账号 OAuth 授权',

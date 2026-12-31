@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import { notify } from '../toast'
-import type { ClientKey, ClientKeyAccessPolicy, RuntimeOccupancy } from '../types/api'
+import type { ClientKey, ClientKeyAccessPolicy, ClientKeyRequest, RuntimeOccupancy } from '../types/api'
 import { useAutoRefresh } from '../composables/useAutoRefresh'
 import CopyButton from './CopyButton.vue'
 import Icon from './Icon.vue'
@@ -11,12 +11,14 @@ import { vScrollHint } from '../directives/scrollHint'
 import Modal from './Modal.vue'
 import TablePlaceholder from './TablePlaceholder.vue'
 import ErrorState from './ErrorState.vue'
+import ResponsesConnections from './ResponsesConnections.vue'
+import RoutePreview from './RoutePreview.vue'
 import ClientKeyAccessFields from './ClientKeyAccessFields.vue'
 import { formatTime } from '../utils/format'
 import { errorMessage } from '../utils/errorMessage'
-import { buildClientKeyPayload, concurrencySummary, dailyResetSummary, quotaSummary } from '../utils/clientKeyQuota'
+import { buildClientKeyPayload, concurrencySummary, dailyResetSummary, quotaForecast, quotaSummary } from '../utils/clientKeyQuota'
 import { useClientKeyActions } from '../utils/clientKeyActions'
-import { useSecretReveal } from '../utils/secretReveal'
+import { revealIssuedSecret, useSecretReveal } from '../utils/secretReveal'
 import { clientKeyAccessSummary, conflictingClientKeyAccessKeys, createUnrestrictedAccessPolicy, normalizeClientKeyAccessPolicy } from '../utils/clientKeyAccess'
 import { emptyAccessDimensionLabels } from '../utils/clientKeyAccessTree'
 import { buildClientKeyIpPolicy, clientKeyIpPolicySummary } from '../utils/clientKeyIpPolicy'
@@ -37,7 +39,11 @@ interface ClientKeyForm {
   ipDenylist: string
 }
 
+const props = defineProps<{ loggingOut?: boolean }>()
 const keys = ref<ClientKey[]>([])
+const forecasts = computed(() => new Map(keys.value.map(key => [key.id, quotaForecast(key)])))
+let listRevision = 0
+const togglingKeyIds = reactive(new Set<string>())
 const loading = ref(true)
 const error = ref('')
 // 实时占用独立轮询；计数只在网关单实例内存中，读取失败时保留上一次快照。
@@ -62,6 +68,7 @@ const saving = ref(false)
 const editingId = ref<string | null>(null)
 const editingConfigVersion = ref<number | null>(null)
 const { secret, secretMode, showSecret, closeSecret } = useSecretReveal()
+const missingSecret = ref<{ name: string; id?: string } | null>(null)
 const { pendingKeyId, pendingAction, rotate, revoke } = useClientKeyActions({
   confirmAction: (message) => window.confirm(message),
   rotateRequest: (id) => api.rotateClientKey(id),
@@ -69,7 +76,61 @@ const { pendingKeyId, pendingAction, rotate, revoke } = useClientKeyActions({
   notify,
   reload: load,
   showSecret,
+  onMissingSecret: key => requireRotation(key.name, key.id),
 })
+
+const creating = ref(false)
+const protectSecret = computed(() => Boolean(secret.value || missingSecret.value) || pendingAction.value === 'rotate' || creating.value)
+
+function requireRotation(name: string, id?: string) {
+  missingSecret.value = { name, id }
+  closeSecret()
+}
+
+async function createKey(payload: ClientKeyRequest) {
+  creating.value = true
+  try {
+    const revealed = await revealIssuedSecret(api.createClientKey(payload), record => showSecret(record, 'create'))
+    if (!revealed) requireRotation(payload.name)
+    showForm.value = false
+    if (revealed) notify('调用方密钥已创建')
+  } finally {
+    creating.value = false
+  }
+}
+
+function acknowledgeMissingSecret() {
+  if (!missingSecret.value) return
+  keyQuery.value = missingSecret.value.id || missingSecret.value.name
+  keyStatusFilter.value = 'all'
+  missingSecret.value = null
+}
+
+function closeForm() {
+  if (!saving.value && !protectSecret.value) showForm.value = false
+}
+
+function canLeave() {
+  if (!protectSecret.value) return true
+  if (missingSecret.value) notify('请先确认密钥轮换提示。', 'error')
+  else notify(secret.value ? '请先保存新密钥并确认。' : '正在生成新密钥，请稍候。', 'error')
+  return false
+}
+defineExpose({ canLeave })
+
+function preventSecretLoss(event: BeforeUnloadEvent) {
+  event.preventDefault()
+  event.returnValue = true
+}
+watch(protectSecret, (pending) => {
+  if (pending) window.addEventListener('beforeunload', preventSecretLoss)
+  else window.removeEventListener('beforeunload', preventSecretLoss)
+}, { flush: 'sync' })
+onBeforeUnmount(() => window.removeEventListener('beforeunload', preventSecretLoss))
+
+function confirmSecretSaved(explicit = false) {
+  if (explicit || window.confirm('我已保存新密钥，确认关闭？关闭后无法再次查看。')) closeSecret()
+}
 
 const form = reactive<ClientKeyForm>({
   name: '',
@@ -120,18 +181,25 @@ const accessConflicts = computed(() => conflictingClientKeyAccessKeys(form.acces
 const emptyAccessScopes = computed(() => emptyAccessDimensionLabels(form.accessPolicy))
 
 async function load() {
+  const request = ++listRevision
   loading.value = true
   error.value = ''
   try {
-    keys.value = await api.listClientKeys()
+    const result = await api.listClientKeys()
+    if (request === listRevision) keys.value = result
   } catch (cause) {
-    error.value = errorMessage(cause)
+    if (request === listRevision) error.value = errorMessage(cause)
   } finally {
-    loading.value = false
+    if (request === listRevision) loading.value = false
   }
 }
 
+function keyBusy(key: ClientKey): boolean {
+  return Boolean(props.loggingOut) || protectSecret.value || pendingKeyId.value != null || togglingKeyIds.has(key.id)
+}
+
 function openCreate() {
+  if (props.loggingOut || protectSecret.value || saving.value) return
   editingId.value = null
   editingConfigVersion.value = null
   Object.assign(form, {
@@ -153,7 +221,7 @@ function openCreate() {
 }
 
 function openEdit(key: ClientKey) {
-  if (pendingKeyId.value != null || key.revokedAt != null) return
+  if (keyBusy(key) || key.revokedAt != null) return
   editingId.value = key.id
   editingConfigVersion.value = key.configVersion ?? null
   Object.assign(form, {
@@ -175,6 +243,7 @@ function openEdit(key: ClientKey) {
 }
 
 async function save() {
+  if (props.loggingOut || saving.value || protectSecret.value) return
   if (!form.name.trim()) {
     notify('请填写密钥名称', 'error')
     return
@@ -200,12 +269,10 @@ async function save() {
         ...(editingConfigVersion.value != null ? { configVersion: editingConfigVersion.value } : {}),
       })
       notify('调用方密钥已更新')
+      showForm.value = false
     } else {
-      const created = await api.createClientKey(payload)
-      showSecret(created, 'create')
-      notify('调用方密钥已创建')
+      await createKey(payload)
     }
-    showForm.value = false
     await load()
   } catch (cause) {
     if (isUpdateConflict(cause)) {
@@ -220,7 +287,8 @@ async function save() {
 }
 
 async function toggle(key: ClientKey) {
-  if (pendingKeyId.value != null || key.revokedAt != null) return
+  if (keyBusy(key) || key.revokedAt != null) return
+  togglingKeyIds.add(key.id)
   try {
     // 启停只提交生命周期字段与配置版本，不携带额度/重置规则快照，避免旧页面回滚他人修改。
     await api.updateClientKey(key.id, {
@@ -238,6 +306,8 @@ async function toggle(key: ClientKey) {
     } else {
       notify(errorMessage(cause), 'error')
     }
+  } finally {
+    togglingKeyIds.delete(key.id)
   }
 }
 
@@ -247,7 +317,7 @@ function isUpdateConflict(cause: unknown): boolean {
 }
 
 async function remove(key: ClientKey) {
-  if (pendingKeyId.value != null) return
+  if (keyBusy(key)) return
   if (!window.confirm(`确定删除调用方密钥「${key.name}」？已发出的请求会立即失效。`)) return
   try {
     await api.deleteClientKey(key.id)
@@ -270,6 +340,7 @@ function fromLocalInput(value: string): number | null {
 }
 
 function keyMoreAction(id: string, key: ClientKey) {
+  if (keyBusy(key)) return
   if (id === 'rotate') rotate(key)
   if (id === 'revoke') revoke(key)
   if (id === 'delete') remove(key)
@@ -291,13 +362,14 @@ onMounted(() => {
         <div v-if="revokedCount"><dt>已撤销</dt><dd class="text-danger">{{ revokedCount }}</dd></div>
       </dl>
       <div class="section-head-actions channel-page-actions">
-        <button type="button" class="button primary" @click="openCreate">
+        <button type="button" class="button primary" :disabled="loggingOut || protectSecret || saving" @click="openCreate">
           <Icon name="plus" :size="17" />
           新建密钥
         </button>
       </div>
     </div>
 
+    <ResponsesConnections :keys="keys" />
     <ErrorState v-if="error" :message="error" :busy="loading" @retry="load" />
 
     <div class="panel table-panel">
@@ -373,6 +445,7 @@ onMounted(() => {
               </td>
               <td class="muted small">
                 <div>{{ quotaSummary(key) }}</div>
+                <div v-if="forecasts.get(key.id)" class="text-warning">{{ forecasts.get(key.id) }}</div>
                 <div v-if="dailyResetSummary(key)" class="client-key-reset-summary">{{ dailyResetSummary(key) }}</div>
                 <div class="client-key-occupancy" :class="{ 'is-active': keyConcurrent(key.id) > 0 }">
                   <span class="client-key-occupancy-dot" aria-hidden="true"></span>
@@ -391,7 +464,7 @@ onMounted(() => {
                     v-if="key.revokedAt == null"
                     type="button"
                     class="button mini"
-                    :disabled="pendingKeyId != null"
+                    :disabled="keyBusy(key)"
                     @click="toggle(key)"
                   >
                     {{ key.enabled ? '停用' : '启用' }}
@@ -402,12 +475,12 @@ onMounted(() => {
                     class="icon-button"
                     title="编辑"
                     aria-label="编辑调用方密钥"
-                    :disabled="pendingKeyId != null"
+                    :disabled="keyBusy(key)"
                     @click="openEdit(key)"
                   >
                     <Icon name="edit" :size="16" />
                   </button>
-                  <ActionMenu :label="key.name + '的更多操作'" compact :disabled="pendingKeyId != null" :items="key.revokedAt ? [{ id: 'delete', label: '删除密钥', icon: 'trash', danger: true }] : [{ id: 'rotate', label: pendingAction === 'rotate' && pendingKeyId === key.id ? '轮换中…' : '轮换密钥', icon: 'refresh' }, { id: 'revoke', label: '永久撤销', icon: 'shield', danger: true }, { id: 'delete', label: '删除密钥', icon: 'trash', danger: true }]" @select="keyMoreAction($event, key)" />
+                  <ActionMenu :label="key.name + '的更多操作'" compact :disabled="keyBusy(key)" :items="key.revokedAt ? [{ id: 'delete', label: '删除密钥', icon: 'trash', danger: true }] : [{ id: 'rotate', label: pendingAction === 'rotate' && pendingKeyId === key.id ? '轮换中…' : '轮换密钥', icon: 'refresh' }, { id: 'revoke', label: '永久撤销', icon: 'shield', danger: true }, { id: 'delete', label: '删除密钥', icon: 'trash', danger: true }]" @select="keyMoreAction($event, key)" />
                 </div>
               </td>
             </tr>
@@ -449,6 +522,7 @@ onMounted(() => {
             <div class="client-key-mobile-metric">
               <span class="client-key-mobile-label">额度 / 限流</span>
               <span class="small">{{ quotaSummary(key) }}</span>
+              <span v-if="forecasts.get(key.id)" class="small text-warning">{{ forecasts.get(key.id) }}</span>
               <span v-if="dailyResetSummary(key)" class="muted small client-key-reset-summary">{{ dailyResetSummary(key) }}</span>
               <span class="client-key-occupancy small" :class="{ 'is-active': keyConcurrent(key.id) > 0 }">
                 <span class="client-key-occupancy-dot" aria-hidden="true"></span>
@@ -469,7 +543,7 @@ onMounted(() => {
               v-if="key.revokedAt == null"
               type="button"
               class="button ghost mini"
-              :disabled="pendingKeyId != null"
+              :disabled="keyBusy(key)"
               @click="toggle(key)"
             >
               {{ key.enabled ? '停用' : '启用' }}
@@ -479,20 +553,20 @@ onMounted(() => {
               type="button"
               class="button ghost mini"
               aria-label="编辑调用方密钥"
-              :disabled="pendingKeyId != null"
+              :disabled="keyBusy(key)"
               @click="openEdit(key)"
             >
               <Icon name="edit" :size="14" />
               编辑
             </button>
-            <ActionMenu :label="key.name + '的更多操作'" compact :disabled="pendingKeyId != null" :items="key.revokedAt ? [{ id: 'delete', label: '删除密钥', icon: 'trash', danger: true }] : [{ id: 'rotate', label: pendingAction === 'rotate' && pendingKeyId === key.id ? '轮换中…' : '轮换密钥', icon: 'refresh' }, { id: 'revoke', label: '永久撤销', icon: 'shield', danger: true }, { id: 'delete', label: '删除密钥', icon: 'trash', danger: true }]" @select="keyMoreAction($event, key)" />
+            <ActionMenu :label="key.name + '的更多操作'" compact :disabled="keyBusy(key)" :items="key.revokedAt ? [{ id: 'delete', label: '删除密钥', icon: 'trash', danger: true }] : [{ id: 'rotate', label: pendingAction === 'rotate' && pendingKeyId === key.id ? '轮换中…' : '轮换密钥', icon: 'refresh' }, { id: 'revoke', label: '永久撤销', icon: 'shield', danger: true }, { id: 'delete', label: '删除密钥', icon: 'trash', danger: true }]" @select="keyMoreAction($event, key)" />
           </div>
         </article>
       </div>
     </div>
 
-    <Modal v-if="showForm" :title="editingId ? '编辑调用方密钥' : '新建调用方密钥'" wide @close="showForm = false">
-      <form class="form-grid" @submit.prevent="save">
+    <Modal v-if="showForm" :title="editingId ? '编辑调用方密钥' : '新建调用方密钥'" wide @close="closeForm">
+      <form class="form-grid" :inert="saving || protectSecret" @submit.prevent="save">
         <div class="form-grid-two">
           <label class="field">
             <span>名称</span>
@@ -572,7 +646,10 @@ onMounted(() => {
             <small>停用后立即拒绝新的请求。</small>
           </span>
         </label>
-        <ClientKeyAccessFields v-model="form.accessPolicy" />
+        <RoutePreview v-if="editingId" :key="editingId" :client-id="editingId" />
+        <ClientKeyAccessFields :model-value="form.accessPolicy" @update:model-value="form.accessPolicy = { ...$event, strictPassthrough: form.accessPolicy.strictPassthrough }" />
+        <label class="checkbox-field"><input v-model="form.accessPolicy.strictPassthrough" type="checkbox" /> 严格透传</label>
+        <p class="muted small">仅使用已启用请求透传的同协议、同名模型渠道。重试同样受限，无匹配渠道时拒绝请求。</p>
         <section class="client-key-ip-policy" aria-labelledby="client-key-ip-policy-title">
           <h3 id="client-key-ip-policy-title">调用 IP 限制</h3>
           <p class="muted small">支持 IPv4、IPv6 和 CIDR 网段，每行一条或用逗号分隔，每份名单最多 256 条。两份名单同时生效，黑名单优先；拒绝的请求返回 403。</p>
@@ -595,17 +672,26 @@ onMounted(() => {
         <span class="access-footer-status" :class="{ 'is-error': emptyAccessScopes.length > 0 }" role="status">
           {{ emptyAccessScopes.length > 0 ? '存在未勾选的空名单，请先完成选择' : '最终可调用的模型与密钥取以上两个维度的交集' }}
         </span>
-        <button type="button" class="button ghost" @click="showForm = false">取消</button>
-        <button type="button" class="button primary" :disabled="saving || accessConflicts.length > 0 || emptyAccessScopes.length > 0" @click="save">
+        <button type="button" class="button ghost" :disabled="saving || protectSecret" @click="closeForm">取消</button>
+        <button type="button" class="button primary" :disabled="saving || protectSecret || accessConflicts.length > 0 || emptyAccessScopes.length > 0" @click="save">
           {{ saving ? '保存中…' : editingId ? '保存修改' : '创建密钥' }}
         </button>
       </template>
     </Modal>
 
+    <Modal v-if="missingSecret" title="密钥明文显示失败" @close="canLeave">
+      <p role="alert">
+        {{ missingSecret.id ? '密钥已轮换，旧密钥已失效。' : '密钥已创建。' }}
+        请在列表中核对「{{ missingSecret.name }}」，通过「更多操作」中的「轮换密钥」获取新明文。
+      </p>
+      <template #footer>
+        <button type="button" class="button primary" @click="acknowledgeMissingSecret">我已知晓，返回列表</button>
+      </template>
+    </Modal>
     <Modal
-      v-if="secret"
+      v-else-if="secret"
       :title="secretMode === 'rotate' ? '新密钥只显示这一次' : '密钥只显示这一次'"
-      @close="closeSecret"
+      @close="confirmSecretSaved()"
     >
       <div class="secret-box">
         <p class="secret-warning">
@@ -621,7 +707,7 @@ onMounted(() => {
         </p>
       </div>
       <template #footer>
-        <button type="button" class="button primary" @click="closeSecret">我已保存</button>
+        <button type="button" class="button primary" @click="confirmSecretSaved(true)">我已保存</button>
       </template>
     </Modal>
   </section>

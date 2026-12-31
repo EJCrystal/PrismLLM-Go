@@ -98,7 +98,9 @@ func scanChannel(row store.Scanner) (Channel, error) {
 	return c, nil
 }
 
-func LoadAll(ctx context.Context, db *sql.DB) ([]Channel, error) {
+func LoadAll(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) ([]Channel, error) {
 	rows, err := db.QueryContext(ctx, channelSelect+" ORDER BY c.name,c.id")
 	if err != nil {
 		return nil, err

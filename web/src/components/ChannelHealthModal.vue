@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../api'
-import type { Channel, ChannelHealthDetail, HealthWindow, HealthBreakdown, UsageReport } from '../types/api'
-import { HEALTH_WINDOWS, HEALTH_LABELS, healthSymbol, healthPercent, healthBucketState, healthCacheHitText, healthCacheRows, healthThroughput, healthMetricWarnings } from '../utils/channelHealth'
+import type { Channel, ChannelHealthDetail, HealthWindow, HealthBreakdown, HealthCooldownEvent, HealthLogFilter, UsageReport } from '../types/api'
+import { HEALTH_WINDOWS, HEALTH_LABELS, healthSymbol, healthPercent, healthBucketState, healthCacheHitText, healthCacheRows, healthThroughput, healthMetricWarnings, failureSummary, healthAttemptTitle } from '../utils/channelHealth'
 import { cooldownReasonLabel } from '../utils/cooldown'
 import { formatDuration, formatTime, formatTokensCompact } from '../utils/format'
 import Modal from './Modal.vue'
@@ -10,14 +10,14 @@ import ErrorState from './ErrorState.vue'
 import { vScrollHint } from '../directives/scrollHint'
 
 const props = defineProps<{ channel: Channel; initialWindow: HealthWindow; concurrentRequests?: number }>()
-const emit = defineEmits<{ close: [changed?: boolean]; changed: [] }>()
+const emit = defineEmits<{ close: [changed?: boolean]; changed: []; logs: [query: HealthLogFilter] }>()
 const window = ref<HealthWindow>(props.initialWindow)
 const detail = ref<ChannelHealthDetail | null>(null)
 const usage = ref<UsageReport | null>(null)
 const usageState = ref<'idle' | 'loading' | 'ready' | 'failed'>('idle')
 const loading = ref(false)
 const error = ref('')
-const dimension = ref<'byModel' | 'byProtocol' | 'byKey'>('byModel')
+const dimension = ref<'byModel' | 'byProtocol' | 'byKey' | 'byModelKey'>('byModel')
 const detailView = ref<'performance' | 'cache'>('performance')
 const cacheDimension = ref<'byChannelKey' | 'byModel'>('byChannelKey')
 const selectedBucket = ref<number | null>(null)
@@ -106,8 +106,47 @@ const cacheHitText = computed(() => healthCacheHitText(usage.value?.total, usage
 const cacheRows = computed(() => healthCacheRows(
   cacheDimension.value === 'byChannelKey' ? usage.value?.byChannelKey : usage.value?.byModel,
 ))
-const rows = computed<HealthBreakdown[]>(() => detail.value?.[dimension.value] || [])
+type BreakdownRow = HealthBreakdown & { model?: string; keyId?: string | null }
+const rows = computed<BreakdownRow[]>(() => detail.value?.[dimension.value] ?? [])
+const failedAttempts = computed(() => {
+  const range = detail.value?.report
+  if (!range) return []
+  return (summary.value?.recentAttempts ?? []).filter(attempt =>
+    attempt.outcome === 'FAILURE' && attempt.createdAt >= range.from && attempt.createdAt < range.to,
+  ).reverse()
+})
+const bucketLabels: Record<HealthWindow, string> = {
+  '15m': '每分钟', '1h': '每 5 分钟', '6h': '每 15 分钟', '24h': '每小时',
+  '7d': '每 6 小时', '15d': '每 24 小时', '30d': '每 24 小时',
+}
+type FailureCriteria = Pick<HealthLogFilter, 'code' | 'model' | 'keyId' | 'logId'>
+function rowCriteria(row: BreakdownRow): FailureCriteria | null {
+  if (!row.metrics.failures) return null
+  switch (dimension.value) {
+    case 'byModel': return row.id === '未知模型' ? null : { model: row.id }
+    case 'byKey': return row.id === '未知密钥' ? null : { keyId: row.id }
+    case 'byModelKey': return row.model && row.model !== '未知模型' && row.keyId ? { model: row.model, keyId: row.keyId } : null
+    default: return null
+  }
+}
 const activeBucket = computed(() => selectedBucket.value == null ? null : detail.value?.trend[selectedBucket.value])
+const cooldownEvents = computed(() => {
+  const range = detail.value?.report
+  if (!range) return []
+  return (detail.value?.cooldownEvents ?? []).filter(event => event.at >= range.from && event.at < range.to)
+})
+const cooldownEventsByBucket = computed(() => detail.value?.trend.map(bucket =>
+  cooldownEvents.value.filter(event => event.at >= bucket.from && event.at < bucket.to),
+) ?? [])
+const activeCooldownEvents = computed(() => selectedBucket.value == null ? [] : cooldownEventsByBucket.value[selectedBucket.value] ?? [])
+function cooldownEventText(event: HealthCooldownEvent): string {
+  return [event.cleared ? '解除冷却' : '设置冷却', event.keyName || '渠道', event.model, cooldownReasonLabel(event.reason)].filter(Boolean).join(' · ')
+}
+function openFailureLogs(criteria: FailureCriteria, bucket = false) {
+  const range = bucket ? activeBucket.value : detail.value?.report
+  if (!range) return
+  emit('logs', { channelId: props.channel.id, channelName: props.channel.name, from: range.from, to: range.to, ...criteria })
+}
 type AvailabilityRow = ChannelHealthDetail['availability'][number]
 const unavailable = computed<AvailabilityRow[]>(() => detail.value?.availability.filter(row => row.state !== 'ACTIVE') || [])
 const unavailableGroups = computed(() => {
@@ -200,7 +239,7 @@ function tryClose() {
         </div>
         <p v-if="detail.report.indexing" class="callout warning" role="status">历史数据正在分批补齐，当前统计尚不完整，请稍后刷新。</p>
         <p v-if="summary.requests.legacyRequests" class="callout warning">另有 {{ summary.requests.legacyRequests }} 条历史请求缺少上游尝试明细，未纳入健康度，避免误算。</p>
-        <p v-if="detail.report.retentionDays < (window === '24h' ? 1 : Number(window.slice(0, -1)))" class="callout warning">当前日志保留 {{ detail.report.retentionDays }} 天，所选时间范围可能不完整。</p>
+        <p v-if="detail.report.retentionDays * 86_400_000 < detail.report.to - detail.report.from" class="callout warning">当前日志保留 {{ detail.report.retentionDays }} 天，所选时间范围可能不完整。</p>
         <section class="health-overview health-card" aria-label="健康总览">
           <div class="health-metric-grid">
             <div>
@@ -225,9 +264,11 @@ function tryClose() {
             <div><span>重试 / 切换率</span><strong>{{ healthPercent(summary.requests.failoverRate) }}</strong></div>
           </div>
           <section class="health-trend" aria-label="健康度历史">
-            <h3>成功率趋势 <small class="muted">{{ window === '24h' ? '每小时' : '每 24 小时' }}</small></h3>
+            <h3>成功率趋势 <small class="muted">{{ bucketLabels[window] }}</small></h3>
             <div class="health-history">
-              <button v-for="(bucket, index) in detail.trend" :key="bucket.from" type="button" class="health-history-bar" :data-state="healthBucketState(bucket.metrics, detail.report.warningErrorRate, detail.report.criticalErrorRate)" :class="{ selected: selectedBucket === index, 'is-empty': bucket.metrics.attempts === 0 }" :title="bucketLabel(bucket)" :aria-label="bucketLabel(bucket)" :aria-pressed="selectedBucket === index" @click="selectedBucket = index" />
+              <button v-for="(bucket, index) in detail.trend" :key="bucket.from" type="button" class="health-history-bar" :data-state="healthBucketState(bucket.metrics, detail.report.warningErrorRate, detail.report.criticalErrorRate)" :class="{ selected: selectedBucket === index, 'is-empty': bucket.metrics.attempts === 0 }" :title="bucketLabel(bucket)" :aria-label="bucketLabel(bucket) + (cooldownEventsByBucket[index]?.length ? '，有冷却变更' : '')" :aria-pressed="selectedBucket === index" @click="selectedBucket = index">
+                <span v-if="cooldownEventsByBucket[index]?.length" class="health-cooldown-marker" aria-hidden="true">◆</span>
+              </button>
             </div>
             <div class="health-history-axis muted small"><span>{{ formatTime(detail.report.from) }}</span><span>{{ formatTime(detail.report.to) }}</span></div>
             <div class="health-history-legend" aria-label="成功率趋势图例">
@@ -236,15 +277,19 @@ function tryClose() {
               <span><i class="health-legend-swatch critical" aria-hidden="true" />异常 ≥ {{ healthPercent(detail.report.criticalErrorRate) }} 失败</span>
               <span><i class="health-legend-swatch empty" aria-hidden="true" />无请求</span>
             </div>
-            <p v-if="activeBucket" class="small health-bucket-detail" role="status">{{ bucketLabel(activeBucket) }}；失败 {{ activeBucket.metrics.failures }} 次，P95 首 token {{ formatDuration(activeBucket.metrics.p95FirstTokenMs) }}。</p>
+            <small v-if="cooldownEvents.length" class="muted">◆ 本实例近期冷却变更</small>
+            <p v-if="activeBucket" class="small health-bucket-detail" role="status">{{ bucketLabel(activeBucket) }}；失败 {{ activeBucket.metrics.failures }} 次，P95 首 token {{ formatDuration(activeBucket.metrics.p95FirstTokenMs) }}。 <span v-if="activeBucket.requests != null">{{ activeBucket.requests }} 个请求，重试 / 切换率 {{ healthPercent(activeBucket.failoverRate) }}。 </span><button v-if="activeBucket.metrics.failures" type="button" class="button ghost mini" @click="openFailureLogs({}, true)">查看失败日志</button></p>
             <p v-else class="muted small">点击时间块查看对应时段样本</p>
+            <ul v-if="activeCooldownEvents.length" class="health-cooldown-events small" aria-label="此时段的冷却变更">
+              <li v-for="(event, index) in activeCooldownEvents" :key="index"><time class="muted" :datetime="new Date(event.at).toISOString()">{{ formatTime(event.at) }}</time><span>{{ cooldownEventText(event) }}</span></li>
+            </ul>
           </section>
           <details class="health-explanation health-overview-explanation">
             <summary>统计口径与判定规则</summary>
             <div class="health-explanation-body muted small">
               <p>真实请求观测 · 不发起额外探测，也不修改模型路由顺序。所有时间按请求完成时间统计。</p>
-              <p>排除 {{ metrics.excluded }} 次客户端取消、参数错误或网关协议转换失败。HTTP 200 后流式失败仍算失败。未知不代表可用或不可用。</p>
-              <p>健康展示按实际失败率判定，不设最少样本门槛；无有效样本或最近一小时无有效样本显示未知。错误率 ≥ {{ healthPercent(detail.report.warningErrorRate) }} 需关注、≥ {{ healthPercent(detail.report.criticalErrorRate) }} 异常；少于 {{ detail.report.minimumSamples }} 个有效样本时提示“小样本，仅供参考”。</p>
+              <p>共排除 {{ metrics.excluded }} 次取消、参数错误、网关限制或协议转换失败等尝试<span v-if="metrics.outputLimited">，其中 {{ metrics.outputLimited }} 次达到输出上限</span>。HTTP 200 后流式失败仍算失败。</p>
+              <p>健康展示按实际失败率判定，不设最少样本门槛；所选时间范围内无有效样本时显示未知。错误率 ≥ {{ healthPercent(detail.report.warningErrorRate) }} 需关注、≥ {{ healthPercent(detail.report.criticalErrorRate) }} 异常；少于 {{ detail.report.minimumSamples }} 个有效样本时提示“小样本，仅供参考”。</p>
               <p>失败率告警和健康恢复通知仍需至少 {{ detail.report.minimumSamples }} 个有效样本；无可用凭据等确定性状态不受该门槛限制。首 token P95 超过 {{ formatDuration(detail.report.slowFirstTokenMs) }}、或 P50 超过 {{ formatDuration(detail.report.slowP50FirstTokenMs) }}，且首 token 样本至少 {{ detail.report.minimumSamples }} 个时提示关注。这两条只影响关注提示，不触发冷却。</p>
               <p>趋势色块按各时段的实际失败率显示正常、需关注或异常，不设最少样本门槛；无有效请求的时段留空，不代表正常。</p>
               <p>TTFT 仅统计有首 token 的成功流式尝试；总耗时按上游单次尝试计时。输出速度为输出 token ÷（上游耗时 − 首 token），包含传输及工具等待，只供同模型、同协议比较。</p>
@@ -262,13 +307,29 @@ function tryClose() {
           </div>
           <template v-if="detailView === 'performance'">
             <div class="health-window-tabs health-dimension-tabs" role="group" aria-label="健康度统计维度">
-              <button v-for="option in ([{ id: 'byModel', label: '按模型' }, { id: 'byProtocol', label: '按出站协议' }, { id: 'byKey', label: '按渠道密钥' }] as const)" :key="option.id" type="button" :aria-pressed="dimension === option.id" :class="{ active: dimension === option.id }" @click="dimension = option.id">{{ option.label }}</button>
+              <button v-for="option in ([{ id: 'byModel', label: '按模型' }, { id: 'byProtocol', label: '按出站协议' }, { id: 'byKey', label: '按渠道密钥' }, { id: 'byModelKey', label: '模型 × 密钥' }] as const)" :key="option.id" type="button" :aria-pressed="dimension === option.id" :class="{ active: dimension === option.id }" @click="dimension = option.id">{{ option.label }}</button>
             </div>
             <p v-if="!rows.length" class="muted small">此时间范围没有上游尝试明细。</p>
             <div v-else v-scroll-hint class="table-scroll health-table-wrap">
               <table class="data-table health-responsive-table health-breakdown">
-                <thead><tr><th scope="col">名称</th><th scope="col">有效尝试</th><th scope="col">成功率</th><th scope="col">首 token P50 / P95</th><th scope="col">耗时 P95</th></tr></thead>
-                <tbody><tr v-for="row in rows" :key="row.id"><td class="health-row-name" data-label="名称">{{ row.name }}<small v-if="row.metrics.attempts > 0 && row.metrics.attempts < detail.report.minimumSamples" class="muted"> 小样本，仅供参考</small></td><td data-label="有效尝试">{{ row.metrics.attempts }}</td><td data-label="成功率">{{ healthPercent(row.metrics.successRate) }}</td><td data-label="首 token P50 / P95">{{ formatDuration(row.metrics.p50FirstTokenMs) }} / {{ formatDuration(row.metrics.p95FirstTokenMs) }}</td><td data-label="耗时 P95">{{ formatDuration(row.metrics.p95TotalMs) }}</td></tr></tbody>
+                <thead><tr><th scope="col">名称</th><th scope="col">有效尝试</th><th scope="col">成功率</th><th scope="col">首 token P50 / P95</th><th scope="col">耗时 P95</th><th scope="col">失败原因</th></tr></thead>
+                <tbody>
+                  <tr v-for="row in rows" :key="row.id">
+                    <td class="health-row-name" data-label="名称">
+                      <strong v-if="row.model">{{ row.model }} · </strong>{{ row.name }}
+                      <small v-if="row.keyId || dimension === 'byKey'" class="muted"> #{{ (row.keyId || row.id).slice(0, 8) }}</small>
+                      <small v-if="row.metrics.attempts > 0 && row.metrics.attempts < detail.report.minimumSamples" class="muted"> 小样本，仅供参考</small>
+                    </td>
+                    <td data-label="有效尝试">{{ row.metrics.attempts }}</td>
+                    <td data-label="成功率">{{ healthPercent(row.metrics.successRate) }}</td>
+                    <td data-label="首 token P50 / P95">{{ formatDuration(row.metrics.p50FirstTokenMs) }} / {{ formatDuration(row.metrics.p95FirstTokenMs) }}</td>
+                    <td data-label="耗时 P95">{{ formatDuration(row.metrics.p95TotalMs) }}</td>
+                    <td data-label="失败原因">
+                      <button v-if="rowCriteria(row)" type="button" class="button ghost mini" @click="openFailureLogs(rowCriteria(row)!)">{{ failureSummary(row.metrics) || row.metrics.failures + ' 次失败' }}</button>
+                      <span v-else>{{ failureSummary(row.metrics) || '—' }}</span>
+                    </td>
+                  </tr>
+                </tbody>
               </table>
             </div>
           </template>
@@ -329,7 +390,22 @@ function tryClose() {
           <section class="health-section health-card" aria-label="主要上游错误">
             <h3>主要上游错误</h3>
             <p v-if="!detail.errors.length" class="muted small">此时间范围没有上游故障记录。</p>
-            <ul v-else class="health-errors"><li v-for="item in detail.errors" :key="item.code"><code>{{ item.code }}</code><strong>{{ item.count }} 次</strong><time class="muted small" :datetime="new Date(item.lastAt).toISOString()">{{ formatTime(item.lastAt) }}</time></li></ul>
+            <ul v-else class="health-errors"><li v-for="item in detail.errors" :key="item.code"><code>{{ item.code }}</code><strong>{{ item.count }} 次</strong><time class="muted small" :datetime="new Date(item.lastAt).toISOString()">{{ formatTime(item.lastAt) }}</time><button type="button" class="button ghost mini" @click="openFailureLogs({ code: item.code })">查看日志</button></li></ul>
+          </section>
+          <section v-if="failedAttempts.length" class="health-section health-card" aria-label="近期失败尝试">
+            <h3>近期失败尝试</h3>
+            <ul class="health-errors">
+              <li v-for="attempt in failedAttempts" :key="attempt.logId + ':' + attempt.attemptIndex">
+                <button type="button" class="button ghost mini" @click="openFailureLogs({ logId: attempt.logId })">{{ healthAttemptTitle(attempt) }} · 查看请求</button>
+              </li>
+            </ul>
+          </section>
+          <section class="health-section health-card" aria-label="冷却记录">
+            <h3>本实例近期冷却变更 <small class="muted">最多 50 条，重启后清空</small></h3>
+            <p v-if="!cooldownEvents.length" class="muted small">所选时间内暂无记录。</p>
+            <ul v-else class="health-cooldown-events small">
+              <li v-for="(event, index) in cooldownEvents" :key="index"><time class="muted" :datetime="new Date(event.at).toISOString()">{{ formatTime(event.at) }}</time><span>{{ cooldownEventText(event) }}</span></li>
+            </ul>
           </section>
         </div>
       </template>
@@ -387,6 +463,9 @@ function tryClose() {
 .health-legend-swatch.empty { background: transparent; border: 1px dashed var(--line-strong); }
 .health-history-axis { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; }
 .health-bucket-detail { overflow-wrap: anywhere; }
+.health-cooldown-marker { color: var(--ink); font-size: 9px; }
+.health-cooldown-events { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.health-cooldown-events li { display: flex; flex-wrap: wrap; gap: 4px 8px; overflow-wrap: anywhere; }
 .health-explanation summary { width: fit-content; color: var(--muted); font-size: 12px; cursor: pointer; }
 .health-explanation summary:focus-visible { outline: 2px solid var(--brand); outline-offset: 3px; border-radius: 3px; }
 .health-explanation-body { display: grid; gap: 6px; padding-top: 8px; line-height: 1.6; overflow-wrap: anywhere; }

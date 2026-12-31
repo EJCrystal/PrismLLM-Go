@@ -1,17 +1,19 @@
 package usage
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/EJCrystal/PrismLLM-Go/internal/config"
 	"github.com/EJCrystal/PrismLLM-Go/internal/credential"
+	"github.com/EJCrystal/PrismLLM-Go/internal/durable"
 	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
 )
 
@@ -21,71 +23,38 @@ type usageEvent struct {
 	ID               string
 	Log              requestlog.Entry
 	Client, Upstream Lease
+	Charges          []Charge `json:",omitempty"`
 	QuotaOnly        bool
 }
 
 func journalDir() string {
-	return filepath.Join(config.String("DURABLE_WRITE_DIRECTORY", "./data/compensation"), "usage-v1")
+	return filepath.Join(durable.Directory(), "usage-v1")
 }
 
 func journalKey(id string) string { return credential.Hash(id)[:16] }
 
 func (e usageEvent) filename() string {
-	return journalKey(e.Client.KeyID) + "-" + journalKey(e.Upstream.KeyID) + "-" + e.ID + ".usage"
+	upstream := journalKey(e.Upstream.KeyID)
+	if len(e.Charges) > 0 {
+		upstream = "multi"
+	}
+	return journalKey(e.Client.KeyID) + "-" + upstream + "-" + e.ID + ".usage"
+}
+
+func (e usageEvent) involves(keyID string) bool {
+	return e.Client.KeyID == keyID || e.Upstream.KeyID == keyID || slices.ContainsFunc(e.Charges, func(c Charge) bool {
+		return c.Lease.KeyID == keyID
+	})
 }
 
 func (s *Service) writeEvent(e usageEvent) error {
-	data, err := json.Marshal(e)
-	if err != nil {
-		return err
-	}
-	sealed, nonce, err := s.vault.Seal(string(data), "usage-v1:"+e.filename())
-	if err != nil {
-		return err
-	}
-	dir := journalDir()
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, "event-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.WriteString(nonce + ":" + sealed)
-	if err == nil {
-		err = tmp.Sync()
-	}
-	closeErr := tmp.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if err = os.Rename(tmp.Name(), filepath.Join(dir, e.filename())); err != nil {
-		return err
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	name := e.filename()
+	return durable.Write(journalDir(), name, "usage-v1:"+name, s.vault, e)
 }
 
 func (s *Service) readEvent(name string) (usageEvent, error) {
 	var e usageEvent
-	data, err := os.ReadFile(filepath.Join(journalDir(), name))
-	if err != nil {
-		return e, err
-	}
-	nonce, body, _ := strings.Cut(string(data), ":")
-	plain, err := s.vault.Open(body, nonce, "usage-v1:"+name)
-	if err != nil {
-		return e, err
-	}
-	if err = json.Unmarshal([]byte(plain), &e); err != nil {
+	if err := durable.Read(journalDir(), name, "usage-v1:"+name, s.vault, &e); err != nil {
 		return e, err
 	}
 	if e.filename() != name {
@@ -129,8 +98,19 @@ func (s *Service) apply(ctx context.Context, e usageEvent, logs bool) (int64, er
 			return 0, err
 		}
 	} else {
-		for _, lease := range []Lease{e.Client, e.Upstream} {
-			if err = lease.settle(ctx, tx, e.Log.Usage.Total, e.Log.Cost); err != nil {
+		tokens := e.Log.AccountedTokens()
+		if err = e.Client.settle(ctx, tx, tokens, e.Log.Cost); err != nil {
+			return 0, err
+		}
+		// The original journal format stored the final upstream lease.
+		if err = e.Upstream.settle(ctx, tx, tokens, e.Log.Cost); err != nil {
+			return 0, err
+		}
+		charges := slices.Clone(e.Charges)
+		// Acquire upstream key row locks in the same order across concurrent failovers.
+		slices.SortStableFunc(charges, func(a, b Charge) int { return cmp.Compare(a.Lease.KeyID, b.Lease.KeyID) })
+		for _, charge := range charges {
+			if err = charge.Lease.settle(ctx, tx, charge.Tokens, charge.Cost); err != nil {
 				return 0, err
 			}
 		}
@@ -151,13 +131,20 @@ func (s *Service) persist(ctx context.Context, e usageEvent) (int64, error, erro
 	}
 	if quotaErr == nil && logErr == nil {
 		if err := os.Remove(filepath.Join(journalDir(), e.filename())); err != nil && !errors.Is(err, os.ErrNotExist) {
-			logErr = err
+			log.Printf("usage journal cleanup failed: %T", err)
 		}
 	}
 	return id, quotaErr, logErr
 }
 
 func (s *Service) replayPending(ctx context.Context, keyID string) error {
+	if keyID != "" {
+		// Read memory first. Retries remove entries from memory only after
+		// writing them to the journal or committing their quota transaction.
+		if err := s.replayUnpersistedQuota(ctx, keyID); err != nil {
+			return err
+		}
+	}
 	entries, err := os.ReadDir(journalDir())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -175,7 +162,8 @@ func (s *Service) replayPending(ctx context.Context, keyID string) error {
 		if entry.IsDir() || !strings.HasSuffix(name, ".usage") {
 			continue
 		}
-		if keyID != "" && !strings.HasPrefix(name, key+"-") && !strings.Contains(name, "-"+key+"-") {
+		direct := strings.HasPrefix(name, key+"-") || strings.Contains(name, "-"+key+"-")
+		if keyID != "" && !direct && !strings.Contains(name, "-multi-") {
 			continue
 		}
 		e, err := s.readEvent(name)
@@ -184,6 +172,9 @@ func (s *Service) replayPending(ctx context.Context, keyID string) error {
 		}
 		if err == nil {
 			if keyID != "" {
+				if !e.involves(keyID) {
+					continue
+				}
 				// A pending historical log does not block a new admission.
 				_, err = s.apply(ctx, e, false)
 			} else {

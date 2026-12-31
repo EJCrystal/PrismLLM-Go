@@ -33,6 +33,14 @@ type compressionStatus struct {
 	Completed    *int64  `json:"completedAt"`
 }
 
+// MarkCompressionInterrupted records an unfinished job before serving requests.
+func (s *Service) MarkCompressionInterrupted(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `update request_body_compression_state
+		set status='paused',error='服务重启，任务已暂停，可手动继续',updated_at=$1
+		where id=1 and status='running'`, time.Now().UnixMilli())
+	return err
+}
+
 func (s *Service) compressionStatus(ctx context.Context) (compressionStatus, error) {
 	var v compressionStatus
 	err := s.db.QueryRowContext(ctx, `select status,mode,cursor_log_id,scanned_rows,processed_rows,failed_rows,
@@ -54,7 +62,7 @@ func (s *Service) compressionAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	if v.State == "running" && s.compressionCancel == nil {
 		v.State = "paused"
-		msg := "任务已中断，可手动继续"
+		msg := "任务未在运行，可手动继续"
 		v.Error = &msg
 	}
 	action := r.PathValue("action")

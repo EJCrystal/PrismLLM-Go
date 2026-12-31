@@ -23,6 +23,23 @@ func Int(name string, fallback int) int {
 	}
 	return v
 }
+
+// DatabasePoolSize reads the PostgreSQL connection limit shared with Kotlin deployments.
+func DatabasePoolSize() (int, error) {
+	value := String("DATABASE_POOL_SIZE", "10")
+	if strings.TrimSpace(value) == "" {
+		return 10, nil
+	}
+	size, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, errors.New("环境变量 DATABASE_POOL_SIZE 必须是整数")
+	}
+	if size < 1 || size > 1024 {
+		return 0, errors.New("DATABASE_POOL_SIZE 必须在 1..1024 之间")
+	}
+	return int(size), nil
+}
+
 func Milliseconds(name string, fallback int) time.Duration {
 	return time.Duration(Int(name, fallback)) * time.Millisecond
 }

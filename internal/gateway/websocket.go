@@ -2,16 +2,17 @@ package gateway
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/EJCrystal/PrismLLM-Go/internal/config"
 	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
 	"github.com/EJCrystal/PrismLLM-Go/internal/protocol"
+	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
 	"github.com/EJCrystal/PrismLLM-Go/internal/routing"
 	"github.com/gorilla/websocket"
 )
@@ -26,6 +27,7 @@ type responsesSocket struct {
 	ctx              context.Context
 	bound            routing.Candidate
 	ids              []string
+	slot             *socketSession
 }
 
 // Only one reader owns each socket. The active turn multiplexes upstream
@@ -71,6 +73,10 @@ func (s *Server) responsesSocket(w http.ResponseWriter, r *http.Request) {
 		httpapi.Fail(w, 400, "invalid_websocket_handshake", "需要有效的 WebSocket 握手")
 		return
 	}
+	if !s.durableStorageReady() {
+		failure(http.StatusServiceUnavailable, "durable_storage_unavailable", "持久补偿存储不可用，请检查磁盘").respond(w, protocol.Responses)
+		return
+	}
 	routes, err := s.routing.Catalog(r.Context())
 	if err != nil {
 		httpapi.DBError(w, err)
@@ -83,7 +89,7 @@ func (s *Server) responsesSocket(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if slices.ContainsFunc(route.Pool, func(c routing.Candidate) bool {
-			return ws.eligible(c) && c.Selectable() == "" && !c.Policy.Disabled && k.AllowsRoute(c.Channel.ID, c.Key.ID)
+			return ws.eligible(c) && c.Selectable() == "" && !c.Policy.Disabled && !s.keyPolicy.Pending(c.Key.ID) && k.AllowsRoute(c.Channel.ID, c.Key.ID, c.Channel.RequestPassthrough)
 		}) {
 			found = true
 			break
@@ -93,6 +99,25 @@ func (s *Server) responsesSocket(w http.ResponseWriter, r *http.Request) {
 		httpapi.Fail(w, 426, "websocket_not_supported", "没有可用的原生 Responses WebSocket 渠道")
 		return
 	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := context.AfterFunc(s.ctx, cancel)
+	defer stop()
+	slot, denied := s.sockets.acquire(s.ctx, k.ID, k.MaxConcurrentRequests, cancel)
+	switch denied {
+	case "shutdown":
+		failure(503, "gateway_shutting_down", "网关正在停止").respond(w, protocol.Responses)
+		return
+	case "key":
+		s.telemetry.ResponsesWebSocketRejected(denied)
+		failure(429, "key_websocket_limit_exceeded", "调用方 WebSocket 连接已满").respond(w, protocol.Responses)
+		return
+	case "instance":
+		s.telemetry.ResponsesWebSocketRejected(denied)
+		failure(503, "websocket_capacity_exceeded", "网关 WebSocket 连接已满").respond(w, protocol.Responses)
+		return
+	}
+	defer s.sockets.release(slot)
 	upgrader := websocket.Upgrader{HandshakeTimeout: 10 * time.Second}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -100,11 +125,13 @@ func (s *Server) responsesSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 	conn.SetReadLimit(int64(bodyLimit()))
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	stop := context.AfterFunc(s.ctx, cancel)
-	defer stop()
+	stopDownstream := context.AfterFunc(ctx, func() {
+		closeSocket(conn, websocket.CloseGoingAway)
+		conn.Close()
+	})
+	defer stopDownstream()
 	ws.ctx = ctx
+	ws.slot = slot
 	ws.client = conn
 	ws.incoming = socketReader(ctx, conn)
 	defer func() {
@@ -112,10 +139,29 @@ func (s *Server) responsesSocket(w http.ResponseWriter, r *http.Request) {
 			ws.upstream.Close()
 		}
 	}()
+	idleTimeout := config.Milliseconds("IDLE_TIMEOUT_MS", 60000)
+	idle := time.NewTimer(idleTimeout)
+	defer idle.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-idle.C:
+			closeSocket(conn, websocket.CloseNormalClosure)
+			return
+		case msg, ok := <-ws.events:
+			if !ok {
+				ws.reject(failure(502, "upstream_websocket_closed", "上游 WebSocket 已断开"))
+				return
+			}
+			if msg.kind != websocket.TextMessage || !utf8.Valid(msg.data) {
+				ws.reject(failure(502, "upstream_invalid_response", "上游 WebSocket 事件无效"))
+				return
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if conn.WriteMessage(msg.kind, msg.data) != nil {
+				return
+			}
 		case msg, ok := <-ws.incoming:
 			if !ok {
 				return
@@ -124,12 +170,14 @@ func (s *Server) responsesSocket(w http.ResponseWriter, r *http.Request) {
 				ws.reject(failure(400, "invalid_websocket_frame", "仅支持 UTF-8 JSON 文本消息"))
 				return
 			}
+			idle.Stop()
 			t := s.newTurn(w, r.WithContext(ctx), protocol.Responses, ws)
-			if f := t.serve(msg.data); f != nil {
-				if f.code == "responses_cancelled" {
-					continue
-				}
-				if f.code != "responses_failed" && f.code != "responses_incomplete" && f.status != 499 {
+			s.sockets.startTurn(slot)
+			f := t.serve(msg.data)
+			s.sockets.endTurn(slot, f == nil)
+			idle.Reset(idleTimeout)
+			if f != nil {
+				if f.status != 499 {
 					ws.reject(f)
 				}
 				return
@@ -137,6 +185,10 @@ func (s *Server) responsesSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
+func closeSocket(conn *websocket.Conn, code int) {
+	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(100*time.Millisecond))
+}
+
 func (ws *responsesSocket) reject(f *proxyFailure) {
 	body := f.envelope(protocol.Responses)
 	body["status"] = f.status
@@ -178,13 +230,15 @@ func (ws *responsesSocket) dial(ctx context.Context, req *http.Request, c routin
 		}
 		return failure(502, "upstream_websocket_handshake_failed", "上游 WebSocket 握手失败")
 	}
-	conn.SetReadLimit(32 << 20)
+	conn.SetReadLimit(int64(upstreamBodyLimit()))
 	ws.upstream = conn
 	ws.bound = c
+	s.sockets.setChannel(ws.slot, c.Channel.Name)
+	context.AfterFunc(ws.ctx, func() { conn.Close() })
 	ws.events = socketReader(ws.ctx, conn)
 	return nil
 }
-func (t *proxyTurn) exchange(ctx context.Context, req *http.Request, c routing.Candidate) *proxyFailure {
+func (t *proxyTurn) exchange(ctx context.Context, req *http.Request, c routing.Candidate, a *requestlog.Attempt, terminal *streamTerminal) *proxyFailure {
 	ws := t.ws
 	if ws.upstream == nil {
 		if f := ws.dial(ctx, req, c, t.server); f != nil {
@@ -199,11 +253,14 @@ func (t *proxyTurn) exchange(ctx context.Context, req *http.Request, c routing.C
 		return closed
 	}
 	t.committed = true
-	t.log.StatusCode = 200
+	t.log.StatusCode = http.StatusOK
+	t.committedStatus = http.StatusOK
+	a.StatusCode = http.StatusSwitchingProtocols
 	idle := time.NewTimer(config.Milliseconds("FIRST_TOKEN_TIMEOUT_MS", 120000))
 	defer idle.Stop()
 	current := ""
 	cancelled := false
+	var usage protocol.UsageObserver
 	for {
 		select {
 		case <-ctx.Done():
@@ -233,38 +290,32 @@ func (t *proxyTurn) exchange(ctx context.Context, req *http.Request, c routing.C
 				return failure(502, "upstream_invalid_response", "上游 WebSocket 事件无效")
 			}
 			idle.Reset(config.Milliseconds("IDLE_TIMEOUT_MS", 60000))
-			if t.log.FirstTokenMs == 0 {
-				t.log.FirstTokenMs = max(1, time.Now().UnixMilli()-t.log.CreatedAt)
+			outcome := protocol.ResponsesTerminal(data, true)
+			if t.log.FirstTokenMs == 0 && (outcome.Terminal || strings.HasSuffix(event, ".delta")) {
+				t.recordFirstToken(c, a, terminal)
 			}
 			resp, _ := data["response"].(fields)
 			if id, _ := resp["id"].(string); id != "" && len(id) <= 512 {
 				current = id
 			}
-			if resp["usage"] != nil {
-				raw, _ := json.Marshal(resp)
-				_, t.log.Usage, _ = protocol.Response(protocol.Responses, protocol.Responses, c.Upstream, raw)
-				t.log.UsageKnown = true
-			}
+			t.log.Usage = usage.Observe(protocol.Responses, data)
+			t.log.UsageKnown = t.log.Usage.Fields != 0
 			if ws.client.WriteMessage(websocket.TextMessage, msg.data) != nil {
 				return failure(499, "client_disconnect", "客户端连接已断开")
 			}
 			t.bytesOut += int64(len(msg.data))
-			switch event {
-			case "response.completed", "response.done":
-				if current != "" {
-					ws.ids = append(ws.ids, current)
-					if len(ws.ids) > 64 {
-						ws.ids = ws.ids[1:]
-					}
-				}
-				return nil
-			case "response.failed", "error":
-				return failure(502, "responses_failed", "上游响应失败")
-			case "response.incomplete":
-				return failure(502, "responses_incomplete", "上游响应未完成")
-			case "response.canceled", "response.cancelled":
-				return failure(499, "responses_cancelled", "客户端已取消生成")
+			if !outcome.Terminal {
+				continue
 			}
+			a.ErrorCode, a.OutputLimitReached = outcome.Code, outcome.OutputLimit
+			t.recordResponsesTerminal(data, outcome, msg.data, a, terminal, -1)
+			if outcome.Code == "" && current != "" {
+				ws.ids = append(ws.ids, current)
+				if len(ws.ids) > 64 {
+					ws.ids = ws.ids[1:]
+				}
+			}
+			return nil
 		}
 	}
 }

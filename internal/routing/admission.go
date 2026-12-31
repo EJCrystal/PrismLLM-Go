@@ -53,14 +53,14 @@ func (rt *Router) Admit(id, channelID, model string, limit channel.Limits) (func
 		if n := limit.MaxConcurrentRequests; n != nil && st.active >= *n {
 			return nil, "concurrency_limit_exceeded", 1
 		}
-		if n := limit.RequestsPerMinute; n != nil && *n > 0 {
+		if n := limit.RequestsPerMinute; n != nil && (channelID == "" || *n > 0) {
 			if channelID == "" {
 				if st.requests >= *n {
 					return nil, "rate_limit_exceeded", 60 - now.Second()
 				}
 			} else {
 				rpm := float64(*n)
-				st.tokens = min(rpm, st.tokens+now.Sub(st.last).Minutes()*rpm)
+				st.tokens = st.refilledTokens(*n, now)
 				st.last = now
 				if st.tokens < 1 {
 					return nil, "rate_limit_exceeded", int((1-st.tokens)*60/rpm) + 1
@@ -112,4 +112,30 @@ func (rt *Router) Occupancy() fields {
 		ch["concurrentRequests"] = ch["concurrentRequests"].(int) + state.active
 	}
 	return fields{"sampledAt": time.Now().UnixMilli(), "channels": channels, "clientKeys": clients}
+}
+
+// UpstreamAdmissionPreview reads the active count and the refilled token balance
+// without consuming a token or changing the minute counters.
+func (rt *Router) UpstreamAdmissionPreview(id string, limit channel.Limits, now time.Time) string {
+	if !limit.Active {
+		return ""
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	state := rt.rates[id]
+	if state == nil {
+		return ""
+	}
+	if n := limit.MaxConcurrentRequests; n != nil && state.active >= *n {
+		return "并发已满"
+	}
+	if n := limit.RequestsPerMinute; n != nil && *n > 0 && state.refilledTokens(*n, now) < 1 {
+		return "每分钟请求数已满"
+	}
+	return ""
+}
+
+func (st *rateState) refilledTokens(rpm int, now time.Time) float64 {
+	rate := float64(rpm)
+	return min(rate, st.tokens+max(0, now.Sub(st.last).Minutes())*rate)
 }

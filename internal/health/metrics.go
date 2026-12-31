@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 
 	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
+	"github.com/EJCrystal/PrismLLM-Go/internal/routing"
 )
 
 const (
-	hourMillis int64 = 3_600_000
-	dayMillis        = 24 * hourMillis
+	minuteMillis int64 = 60_000
+	hourMillis         = 60 * minuteMillis
+	dayMillis          = 24 * hourMillis
 
 	// SampleThreshold is the minimum sample size for latency warnings and alerts.
 	SampleThreshold = 20
@@ -21,21 +23,30 @@ const (
 
 // Metrics summarizes attempts over a time window. Excluded attempts are counted separately.
 type Metrics struct {
-	Attempts     int64    `json:"attempts"`
-	Successes    int64    `json:"successes"`
-	Failures     int64    `json:"failures"`
-	Excluded     int64    `json:"excluded"`
-	SuccessRate  *float64 `json:"successRate"`
-	FirstSamples int64    `json:"firstTokenSamples"`
-	P50First     *float64 `json:"p50FirstTokenMs"`
-	P95First     *float64 `json:"p95FirstTokenMs"`
-	P50Total     *float64 `json:"p50TotalMs"`
-	P95Total     *float64 `json:"p95TotalMs"`
-	TPS          *float64 `json:"outputTokensPerSecond"`
-	TPSSamples   int64    `json:"throughputSamples"`
-	LastSuccess  *int64   `json:"lastSuccessAt"`
-	LastFailure  *int64   `json:"lastFailureAt"`
-	LastObserved *int64   `json:"lastObservedAt"`
+	Attempts      int64            `json:"attempts"`
+	Successes     int64            `json:"successes"`
+	Failures      int64            `json:"failures"`
+	OutputLimited int64            `json:"outputLimited"`
+	Excluded      int64            `json:"excluded"`
+	SuccessRate   *float64         `json:"successRate"`
+	FirstSamples  int64            `json:"firstTokenSamples"`
+	P50First      *float64         `json:"p50FirstTokenMs"`
+	P95First      *float64         `json:"p95FirstTokenMs"`
+	P50Total      *float64         `json:"p50TotalMs"`
+	P95Total      *float64         `json:"p95TotalMs"`
+	TPS           *float64         `json:"outputTokensPerSecond"`
+	TPSSamples    int64            `json:"throughputSamples"`
+	LastSuccess   *int64           `json:"lastSuccessAt"`
+	LastFailure   *int64           `json:"lastFailureAt"`
+	LastObserved  *int64           `json:"lastObservedAt"`
+	FailureKinds  map[string]int64 `json:"failureKinds"`
+}
+
+func metricsAt(groups map[string]Metrics, id string) Metrics {
+	if m, ok := groups[id]; ok {
+		return m
+	}
+	return Metrics{FailureKinds: map[string]int64{}}
 }
 
 func ratio(n, total int64) *float64 {
@@ -56,9 +67,10 @@ type Snapshot struct {
 }
 
 type window struct {
-	from, to int64
-	channel  string
-	tx       *sql.Tx
+	from, to        int64
+	channel         string
+	tx              *sql.Tx
+	cooldownHistory func(channelID string, from, to int64) []routing.CooldownEvent
 }
 
 // Only the dimension expression is interpolated, from fixed internal expressions.
@@ -67,17 +79,31 @@ func (p window) groups(ctx context.Context, dimension string) (map[string]Metric
 	rows, err := p.tx.QueryContext(ctx, `select `+dimension+` as dimension,
           count(*) filter(where outcome <> 'EXCLUDED'),count(*) filter(where outcome = 'SUCCESS'),
           count(*) filter(where outcome = 'FAILURE'),count(*) filter(where outcome = 'EXCLUDED'),
+          count(*) filter(where outcome = 'EXCLUDED' and error_code = 'responses_incomplete'),
+          count(*) filter(where failure_kind = 'limited'),count(*) filter(where failure_kind = 'auth'),
+          count(*) filter(where failure_kind = 'timeout'),count(*) filter(where failure_kind = 'incomplete'),
+          count(*) filter(where failure_kind = 'server'),count(*) filter(where failure_kind = 'other'),
           count(first_token_ms) filter(where outcome = 'SUCCESS' and stream),
           percentile_cont(0.5) within group(order by first_token_ms) filter(where outcome = 'SUCCESS' and stream),
           percentile_cont(0.95) within group(order by first_token_ms) filter(where outcome = 'SUCCESS' and stream),
           percentile_cont(0.5) within group(order by elapsed_ms) filter(where outcome = 'SUCCESS'),
           percentile_cont(0.95) within group(order by elapsed_ms) filter(where outcome = 'SUCCESS'),
-          count(*) filter(where outcome = 'SUCCESS' and stream and output_tokens > 0 and elapsed_ms > first_token_ms),
+          count(*) filter(where outcome = 'SUCCESS' and stream and output_tokens > 0 and (attempt_index = 1 or output_tokens_per_attempt) and elapsed_ms > first_token_ms),
           percentile_cont(0.5) within group(order by output_tokens * 1000.0 / nullif(elapsed_ms-first_token_ms,0))
-              filter(where outcome = 'SUCCESS' and stream and output_tokens > 0 and elapsed_ms > first_token_ms),
+              filter(where outcome = 'SUCCESS' and stream and output_tokens > 0 and (attempt_index = 1 or output_tokens_per_attempt) and elapsed_ms > first_token_ms),
           max(created_at) filter(where outcome = 'SUCCESS'),max(created_at) filter(where outcome='FAILURE'),
           max(created_at) filter(where outcome <> 'EXCLUDED')
-        from request_attempts where created_at >= $1 and created_at < $2 and ($3='' or channel_id=$3)
+        from (
+          select *,case
+            when outcome <> 'FAILURE' then null
+            when status_code = 429 or error_code in ('rate_limit_exceeded','rate_limit','rate_limit_error') then 'limited'
+            when status_code in (401,403) then 'auth'
+            when status_code in (408,504) or error_code = 'upstream_timeout' then 'timeout'
+            when error_code = 'responses_incomplete' then 'incomplete'
+            when status_code >= 500 or error_code in ('upstream_unreachable','stream_interrupted','upstream_empty_stream') then 'server'
+            else 'other' end as failure_kind
+          from request_attempts where created_at >= $1 and created_at < $2 and ($3='' or channel_id=$3)
+        ) attempts_by_cause
         group by dimension`, p.from, p.to, p.channel)
 	if err != nil {
 		return nil, err
@@ -87,9 +113,17 @@ func (p window) groups(ctx context.Context, dimension string) (map[string]Metric
 	for rows.Next() {
 		var id string
 		var m Metrics
-		if err = rows.Scan(&id, &m.Attempts, &m.Successes, &m.Failures, &m.Excluded, &m.FirstSamples, &m.P50First, &m.P95First,
+		var limited, auth, timeout, incomplete, server, other int64
+		if err = rows.Scan(&id, &m.Attempts, &m.Successes, &m.Failures, &m.Excluded, &m.OutputLimited,
+			&limited, &auth, &timeout, &incomplete, &server, &other, &m.FirstSamples, &m.P50First, &m.P95First,
 			&m.P50Total, &m.P95Total, &m.TPSSamples, &m.TPS, &m.LastSuccess, &m.LastFailure, &m.LastObserved); err != nil {
 			return nil, err
+		}
+		m.FailureKinds = make(map[string]int64)
+		for kind, n := range map[string]int64{"limited": limited, "auth": auth, "timeout": timeout, "incomplete": incomplete, "server": server, "other": other} {
+			if n > 0 {
+				m.FailureKinds[kind] = n
+			}
 		}
 		m.SuccessRate = ratio(m.Successes, m.Attempts)
 		groups[id] = m
@@ -104,6 +138,31 @@ type requestStats struct {
 	Failovers    int64    `json:"failoverRequests"`
 	FailoverRate *float64 `json:"failoverRate"`
 	Legacy       int64    `json:"legacyRequests"`
+}
+
+type bucketTraffic struct {
+	requests, retries int64
+}
+
+func (p window) bucketRequests(ctx context.Context, dimension string) (map[string]bucketTraffic, error) {
+	rows, err := p.tx.QueryContext(ctx, `select bucket,count(*),count(*) filter(where l.upstream_attempts > 1)
+        from (select distinct `+dimension+` as bucket,log_id from request_attempts
+              where created_at >= $1 and created_at < $2 and channel_id = $3 and outcome <> 'EXCLUDED') a
+        join request_logs l on l.id=a.log_id group by bucket`, p.from, p.to, p.channel)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	traffic := map[string]bucketTraffic{}
+	for rows.Next() {
+		var id string
+		var v bucketTraffic
+		if err = rows.Scan(&id, &v.requests, &v.retries); err != nil {
+			return nil, err
+		}
+		traffic[id] = v
+	}
+	return traffic, rows.Err()
 }
 
 func (p window) requests(ctx context.Context) (map[string]requestStats, error) {
@@ -168,6 +227,14 @@ func (p window) pending(ctx context.Context) (map[string]int64, error) {
 	}
 	defer rows.Close()
 	latest := map[string]int64{}
+	observe := func(id string, at int64) {
+		if id == "" || (p.channel != "" && id != p.channel) {
+			return
+		}
+		if previous, ok := latest[id]; !ok || at > previous {
+			latest[id] = at
+		}
+	}
 	for rows.Next() {
 		var id string
 		var raw []byte
@@ -175,12 +242,12 @@ func (p window) pending(ctx context.Context) (map[string]int64, error) {
 		if err = rows.Scan(&id, &raw, &at); err != nil {
 			return nil, err
 		}
-		latest[id] = max(latest[id], at)
+		observe(id, at)
 		var attempts []requestlog.Attempt
 		if json.Unmarshal(raw, &attempts) == nil {
 			for _, a := range attempts {
 				if !a.Skipped {
-					latest[a.ChannelID] = max(latest[a.ChannelID], at)
+					observe(a.ChannelID, at)
 				}
 			}
 		}

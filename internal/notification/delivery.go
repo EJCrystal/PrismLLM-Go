@@ -103,9 +103,16 @@ func (s *Service) complete(ctx context.Context, t deliveryTask, result deliveryR
 		backoff := [...]int64{5000, 30000, 120000, 600000}
 		next += max(backoff[t.attempts-1], result.delay.Milliseconds())
 	}
-	_, err := s.db.ExecContext(ctx, `update notification_deliveries set status=$3,updated_at=$4,next_attempt_at=$5,last_status_code=$6,
+	updated, err := s.db.ExecContext(ctx, `update notification_deliveries set status=$3,updated_at=$4,next_attempt_at=$5,last_status_code=$6,
  error_code=$7,lease_token=null,lease_until=null where id=$1 and status='in_flight' and lease_token=$2 and lease_until>$4`,
 		t.id, t.lease, status, now, next, store.Nullable(result.status), store.Nullable(result.code))
+	if err != nil {
+		return err
+	}
+	rows, err := updated.RowsAffected()
+	if err == nil && rows > 0 && s.metrics != nil {
+		s.metrics.NotificationDelivery(status)
+	}
 	return err
 }
 
@@ -119,6 +126,9 @@ func (s *Service) runDeliveries(ctx context.Context) {
 		if capacity := cap(active) - len(active); capacity > 0 {
 			tasks, err := s.claim(ctx, capacity)
 			if err != nil && ctx.Err() == nil {
+				if s.metrics != nil {
+					s.metrics.NotificationFailed("delivery")
+				}
 				log.Printf("notification claim: %T", err)
 			}
 			if err == nil {
@@ -128,6 +138,9 @@ func (s *Service) runDeliveries(ctx context.Context) {
 						defer func() { <-active }()
 						result := s.deliver(ctx, task)
 						if err := s.complete(ctx, task, result); err != nil && ctx.Err() == nil {
+							if s.metrics != nil {
+								s.metrics.NotificationFailed("delivery")
+							}
 							log.Printf("notification completion: %T", err)
 						}
 					})

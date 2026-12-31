@@ -29,12 +29,16 @@ type usage struct {
 	DailyRequests         int64  `json:"dailyRequests"`
 	ConcurrentRequests    int    `json:"concurrentRequests"`
 	CurrentMinuteRequests int    `json:"currentMinuteRequests"`
+	SampledAt             *int64 `json:"sampledAt,omitempty"`
+	PeriodStart           *int64 `json:"periodStart,omitempty"`
+	NextResetAt           *int64 `json:"nextResetAt,omitempty"`
 }
 
 type accessPolicy struct {
-	Channels    idScope  `json:"channels"`
-	Models      idScope  `json:"models"`
-	ChannelKeys keyScope `json:"channelKeys"`
+	StrictPassthrough bool     `json:"strictPassthrough,omitempty"`
+	Channels          idScope  `json:"channels"`
+	Models            idScope  `json:"models"`
+	ChannelKeys       keyScope `json:"channelKeys"`
 }
 
 type idScope struct {
@@ -66,9 +70,17 @@ func (s idScope) allows(id string) bool { return allowsTarget(s.Mode, slices.Con
 
 func (k Key) AllowsModel(model string) bool { return k.AccessPolicy.Models.allows(model) }
 
-func (k Key) AllowsRoute(channelID, keyID string) bool {
+func (k Key) AllowsChannel(channelID string) bool { return k.AccessPolicy.Channels.allows(channelID) }
+
+func (k Key) RequiresCredentialGrant() bool { return k.AccessPolicy.ChannelKeys.Mode == "allowlist" }
+
+func (k Key) AllowsCredential(channelID, keyID string) bool {
 	scope := k.AccessPolicy.ChannelKeys
-	return k.AccessPolicy.Channels.allows(channelID) && allowsTarget(scope.Mode, slices.Contains(scope.Keys, grant{channelID, keyID, "static"}))
+	return k.AllowsChannel(channelID) && allowsTarget(scope.Mode, slices.Contains(scope.Keys, grant{channelID, keyID, "static"}))
+}
+
+func (k Key) AllowsRoute(channelID, keyID string, passthrough bool) bool {
+	return (!k.AccessPolicy.StrictPassthrough || passthrough) && k.AllowsCredential(channelID, keyID)
 }
 
 func networkPrefix(raw string) (netip.Prefix, error) {

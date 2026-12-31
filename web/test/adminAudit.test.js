@@ -14,7 +14,7 @@ describe('adminAudit: 管理操作审计展示', () => {
     assert.equal(auditActionLabel('client_key.rotate'), '轮换调用方密钥')
     assert.equal(auditActionLabel('client_key.revoke'), '撤销调用方密钥')
     assert.equal(auditActionLabel('model_price.batch'), '批量套用模型单价')
-    assert.equal(auditActionLabel('model_route.pin.update'), '更新模型首选渠道')
+    assert.equal(auditActionLabel('model_route.pin.update'), '更新模型首选顺序')
     assert.equal(auditActionLabel('model_route.update'), '更新模型路由')
     assert.equal(auditActionLabel('model_default_price.create'), '创建模型默认价')
     assert.equal(auditActionLabel('request_log.retention.update'), '更新请求日志保留策略')
@@ -29,7 +29,7 @@ describe('adminAudit: 管理操作审计展示', () => {
 
   it('可按首选渠道变更筛选审计记录', () => {
     assert.deepEqual(auditActionOptions.find(option => option.value === 'model_route.pin.update'), {
-      value: 'model_route.pin.update', label: '更新模型首选渠道',
+      value: 'model_route.pin.update', label: '更新模型首选顺序',
     })
   })
 
@@ -181,7 +181,8 @@ describe('adminAudit: 管理操作审计展示', () => {
     assert.equal(values.has('antigravity.agy.profile.delete'), false)
     assert.equal(values.has('channel_egress_settings.update'), false)
     assert.equal(values.has('system_prompt_settings.update'), true)
-    assert.equal(values.has('redaction.settings.update'), true)
+    assert.equal(values.has('redaction.settings.update'), false)
     assert.equal(values.has('model_routing_settings.update'), true)
+    assert.equal(values.has('websocket.disconnect'), true)
   })
 })

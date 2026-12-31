@@ -27,7 +27,7 @@ func New(ctx context.Context, db *sql.DB) *Service {
 }
 
 // Register adds the log, pricing and usage endpoints to the admin mux.
-func (s *Service) Register(mux *http.ServeMux, hasComparison func(int64) bool) {
+func (s *Service) Register(mux *http.ServeMux) {
 	for _, path := range []string{"/admin/api/model-prices", "/admin/api/model-default-prices"} {
 		mux.HandleFunc("GET "+path, s.prices)
 		mux.HandleFunc("POST "+path, s.prices)
@@ -35,9 +35,7 @@ func (s *Service) Register(mux *http.ServeMux, hasComparison func(int64) bool) {
 		mux.HandleFunc("DELETE "+path+"/{id}", s.prices)
 	}
 	mux.HandleFunc("POST /admin/api/model-prices/batch", s.prices)
-	mux.HandleFunc("GET /admin/api/request-logs", func(w http.ResponseWriter, r *http.Request) {
-		s.listLogs(w, r, hasComparison)
-	})
+	mux.HandleFunc("GET /admin/api/request-logs", s.listLogs)
 	mux.HandleFunc("GET /admin/api/request-logs/{id}/body", s.logBody)
 	mux.HandleFunc("GET /admin/api/request-logs/filter-options", s.logFilters)
 	mux.HandleFunc("GET /admin/api/usage-report", s.usageReport)

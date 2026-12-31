@@ -4,12 +4,18 @@ package client
 import (
 	"database/sql"
 	"net/http"
+	"time"
 )
 
-// Activity provides the current load of a caller key.
+// Activity provides current caller key usage from one minute window.
 type Activity interface {
-	InFlight(id string) int
-	MinuteRequests(id string) int
+	ClientActivity(ids []string) (time.Time, map[string]KeyActivity)
+}
+
+// KeyActivity contains the in-memory usage counters of a caller key.
+type KeyActivity struct {
+	ConcurrentRequests    int
+	CurrentMinuteRequests int
 }
 
 type Service struct {

@@ -1,4 +1,4 @@
-import type { HealthMetrics, HealthState, HealthWindow, HealthRecentAttempt, UsageGroup } from '../types/api'
+import type { HealthMetrics, HealthState, HealthWindow, HealthRecentAttempt, HealthFailureKind, UsageGroup } from '../types/api'
 import { usageCacheHitRate, usageGroupLabel } from './usageReport'
 import { formatTime, formatDuration, formatTokensCompact } from './format'
 
@@ -17,6 +17,7 @@ export function healthAttemptTitle(attempt: HealthRecentAttempt): string {
 }
 
 export const HEALTH_WINDOWS: { id: HealthWindow; label: string }[] = [
+  { id: '15m', label: '15 分钟' }, { id: '1h', label: '1 小时' }, { id: '6h', label: '6 小时' },
   { id: '24h', label: '24 小时' }, { id: '7d', label: '7 天' }, { id: '15d', label: '15 天' }, { id: '30d', label: '30 天' },
 ]
 export const HEALTH_LABELS: Record<HealthState, string> = {
@@ -120,4 +121,17 @@ export function healthBucketState(metrics: HealthMetrics, warningRate = 0.05, cr
   if (metrics.attempts <= 0) return 'UNKNOWN'
   const rate = metrics.failures / metrics.attempts
   return rate >= criticalRate ? 'CRITICAL' : rate >= warningRate ? 'WARNING' : 'HEALTHY'
+}
+
+const failureLabels: Record<HealthFailureKind, string> = {
+  limited: '限流', auth: '鉴权失败', timeout: '超时', server: '上游故障', incomplete: '生成未完成', other: '其他失败',
+}
+
+export function failureSummary(metrics: HealthMetrics): string {
+  const counts = metrics.failureKinds ?? {}
+  return (Object.keys(failureLabels) as HealthFailureKind[])
+    .filter(kind => counts[kind])
+    .sort((a, b) => (counts[b] ?? 0) - (counts[a] ?? 0))
+    .slice(0, 2)
+    .map(kind => failureLabels[kind] + ' ' + counts[kind] + ' 次').join(' · ')
 }

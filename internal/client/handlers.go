@@ -36,7 +36,7 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request) {
 		httpapi.DBError(w, err)
 		return
 	}
-	if err := s.loadUsage(r.Context(), clients); err != nil {
+	if err := s.loadUsage(r.Context(), clients, true); err != nil {
 		httpapi.DBError(w, err)
 		return
 	}
@@ -134,7 +134,7 @@ func (s *Service) save(w http.ResponseWriter, r *http.Request) {
 		}{c, key})
 		return
 	}
-	if err := s.loadUsage(ctx, []*Key{c}); err != nil {
+	if err := s.loadUsage(ctx, []*Key{c}, false); err != nil {
 		httpapi.DBError(w, err)
 		return
 	}
@@ -149,8 +149,11 @@ func editKey(w http.ResponseWriter, ctx context.Context, tx *sql.Tx, c *Key, raw
 		Enabled       *bool
 		ExpiresAt     json.RawMessage
 		ConfigVersion *int64
-		AccessPolicy  *accessPolicy
-		IPPolicy      *ipPolicy
+		AccessPolicy  *struct {
+			accessPolicy
+			StrictPassthrough *bool `json:"strictPassthrough"`
+		}
+		IPPolicy *ipPolicy
 	}
 	limits := c.Limits
 	if json.Unmarshal(raw, &req) != nil || json.Unmarshal(raw, &limits) != nil || !httpapi.ValidName(req.Name) {
@@ -187,9 +190,12 @@ func editKey(w http.ResponseWriter, ctx context.Context, tx *sql.Tx, c *Key, raw
 		}
 	}
 	if req.AccessPolicy != nil {
-		if !replaceAccess(w, ctx, tx, c, *req.AccessPolicy) {
+		if !replaceAccess(w, ctx, tx, c, req.AccessPolicy.accessPolicy) {
 			return false
 		}
+	}
+	if req.AccessPolicy != nil && req.AccessPolicy.StrictPassthrough != nil {
+		c.AccessPolicy.StrictPassthrough = *req.AccessPolicy.StrictPassthrough
 	}
 	if !create {
 		c.ConfigVersion++
@@ -198,9 +204,9 @@ func editKey(w http.ResponseWriter, ctx context.Context, tx *sql.Tx, c *Key, raw
 	deny, _ := json.Marshal(c.IPPolicy.Denylist)
 	_, err := tx.ExecContext(ctx, `UPDATE client_keys SET name=$2,enabled=$3,expires_at=$4,daily_request_limit=$5,daily_token_limit=$6,
         daily_usd_limit=$7,requests_per_minute=$8,max_concurrent_requests=$9,daily_reset_timezone=$10,daily_reset_time=$11,
-        quota_reset_revision=$12,config_version=$13,ip_allowlist=$14,ip_denylist=$15 WHERE id=$1`,
+        quota_reset_revision=$12,config_version=$13,ip_allowlist=$14,ip_denylist=$15,strict_passthrough=$16 WHERE id=$1`,
 		c.ID, req.Name, c.Enabled, c.ExpiresAt, limits.DailyRequestLimit, limits.DailyTokenLimit, limits.DailyUSDLimit, limits.RequestsPerMinute,
-		limits.MaxConcurrentRequests, limits.DailyResetTimezone, limits.DailyResetTime, limits.NextRevision(c.Limits), c.ConfigVersion, string(allow), string(deny))
+		limits.MaxConcurrentRequests, limits.DailyResetTimezone, limits.DailyResetTime, limits.NextRevision(c.Limits), c.ConfigVersion, string(allow), string(deny), c.AccessPolicy.StrictPassthrough)
 	if err != nil {
 		httpapi.DBError(w, err)
 		return false

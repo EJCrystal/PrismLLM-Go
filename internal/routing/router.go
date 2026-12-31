@@ -13,9 +13,15 @@ type fields = map[string]any
 
 // Router holds the gateway instance's admission counters, scheduling data and live traces.
 type Router struct {
-	db       *sql.DB
-	instance string
-	changes  atomic.Uint64
+	db               *sql.DB
+	instance         string
+	changes          atomic.Uint64
+	cooldownHistory  cooldownHistory
+	cooldownMu       sync.Mutex
+	cooldowns        map[string]cooldownState
+	cooldownInFlight map[string]chan struct{}
+	cooldownPending  map[string]cooldownWrite
+	cooldownSignal   chan struct{}
 
 	mu       sync.Mutex
 	rates    map[string]*rateState
@@ -28,11 +34,15 @@ type Router struct {
 
 func New(db *sql.DB) *Router {
 	return &Router{
-		db:       db,
-		instance: store.NewID(),
-		rates:    make(map[string]*rateState),
-		samples:  make(map[string]*sample),
-		bindings: make(map[string]affinityBinding),
+		db:               db,
+		cooldowns:        make(map[string]cooldownState),
+		cooldownPending:  make(map[string]cooldownWrite),
+		cooldownInFlight: make(map[string]chan struct{}),
+		cooldownSignal:   make(chan struct{}, 1),
+		instance:         store.NewID(),
+		rates:            make(map[string]*rateState),
+		samples:          make(map[string]*sample),
+		bindings:         make(map[string]affinityBinding),
 	}
 }
 

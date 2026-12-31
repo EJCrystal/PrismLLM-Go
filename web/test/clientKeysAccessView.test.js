@@ -17,6 +17,7 @@ const { parse } = await import('@vue/compiler-sfc')
 const { createServer } = await import('vite')
 const vue = (await import('@vitejs/plugin-vue')).default
 const originalFetch = globalThis.fetch
+const originalConfirm = window.confirm
 const policy = {
   channels: { mode: 'allowlist', ids: ['channel-a', 'channel-b'] },
   channelKeys: { mode: 'allowlist', keys: [{ channelId: 'channel-a', keyId: 'key-a' }, { channelId: 'channel-b', keyId: 'key-b' }] },
@@ -46,7 +47,7 @@ const modelRoutes = {
 }
 
 describe('真实调用方密钥视图访问范围行为', () => {
-  let server, view, app, saved, writes, failSave, calls
+  let server, view, app, saved, writes, failSave, calls, connections
   async function settle() { await nextTick(); await delay(45); await nextTick() }
   async function component(name, overrides = {}) {
     const loaded = (await server.ssrLoadModule('/src/components/' + name + '.vue')).default
@@ -57,8 +58,9 @@ describe('真实调用方密钥视图访问范围行为', () => {
     server = await createServer({ root: new URL('..', import.meta.url).pathname.replace(/^\/(\w:)/, '$1'), configFile: false, plugins: [vue()], optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false }, appType: 'custom' })
     const icon = await component('Icon')
     const overrides = { Icon: icon }
-    for (const name of ['Modal', 'CopyButton', 'ActionMenu', 'TablePlaceholder', 'ErrorState']) overrides[name] = await component(name, { Icon: icon })
-    for (const name of ['AccessModeToggle', 'ClientKeyAccessTree']) overrides[name] = await component(name, { Icon: icon })
+    for (const name of ['Modal', 'CopyButton', 'ActionMenu', 'TablePlaceholder', 'ErrorState', 'ResponsesConnections', 'RoutePreview']) overrides[name] = await component(name, { Icon: icon })
+    overrides.AccessModeToggle = await component('AccessModeToggle', { Icon: icon })
+    overrides.ClientKeyAccessTree = await component('ClientKeyAccessTree', { Icon: icon, CopyButton: overrides.CopyButton })
     if (existsSync(new URL('../src/components/ClientKeyAccessFields.vue', import.meta.url))) {
       overrides.ClientKeyAccessFields = await component('ClientKeyAccessFields', {
         Icon: icon, CopyButton: overrides.CopyButton,
@@ -67,13 +69,22 @@ describe('真实调用方密钥视图访问范围行为', () => {
     }
     view = await component('ClientKeysView', overrides)
   })
-  afterEach(async () => { app?.unmount(); app = null; await settle(); document.body.innerHTML = ''; globalThis.fetch = originalFetch })
+  afterEach(async () => { app?.unmount(); app = null; await settle(); document.body.innerHTML = ''; globalThis.fetch = originalFetch; window.confirm = originalConfirm })
   after(async () => { await server?.close(); dom.window.close() })
 
   async function mount() {
     saved = record(); writes = []; calls = []; failSave = false
+    connections = [{ id: 'socket-1', clientKeyId: saved.id, channel: '渠道 A', active: true, turns: 1, ageMs: 125 }]
     globalThis.fetch = async (url, options = {}) => {
       calls.push(url)
+      if (url === '/admin/api/responses-connections') return new Response(JSON.stringify({ limit: 2, perKeyLimit: 1, sessions: connections }))
+      if (url === '/admin/api/responses-connections/socket-1' && options.method === 'DELETE') {
+        connections = []
+        return new Response(null, { status: 204 })
+      }
+      if (url === '/admin/api/client-keys/client-1/route-preview?model=Model-A&protocol=responses&transport=websocket') {
+        return new Response(JSON.stringify({ model: 'Model-A', candidates: ['渠道 A · 原生透传 · WEBSOCKET'], excluded: ['渠道 B · WebSocket 未启用'] }))
+      }
       if (url === '/admin/api/occupancy') return new Response(JSON.stringify({ sampledAt: 1, channels: [], clientKeys: [] }))
       if (url === '/admin/api/channels') return new Response(JSON.stringify(catalog))
       if (url === '/admin/api/model-routes/options') return new Response(JSON.stringify(modelRoutes))
@@ -121,6 +132,41 @@ describe('真实调用方密钥视图访问范围行为', () => {
   }
   const checkedCount = () => document.querySelectorAll('.modal fieldset input[type="checkbox"]:checked').length
 
+  it('预览已保存密钥的 WebSocket 路由并展示排除原因', async () => {
+    await mount()
+    await edit()
+    const model = document.querySelector('input[aria-label="预览模型"]')
+    const protocol = document.querySelector('select[aria-label="预览协议"]')
+    assert.ok(model && protocol)
+    assert.equal(button('查看候选').disabled, true)
+    model.value = 'Model-A'
+    model.dispatchEvent(new Event('input'))
+    protocol.value = 'responses/websocket'
+    protocol.dispatchEvent(new Event('change'))
+    await settle()
+    button('查看候选').click()
+    await settle()
+    assert.match(model.closest('details').textContent, /渠道 A · 原生透传 · WEBSOCKET/)
+    assert.match(model.closest('details').textContent, /排除 · 渠道 B · WebSocket 未启用/)
+    assert.deepEqual(writes, [])
+  })
+
+  it('展开连接列表后可断开连接并刷新', async () => {
+    await mount()
+    assert.equal(calls.includes('/admin/api/responses-connections'), false)
+    const panel = document.querySelector('details.ws-panel')
+    panel.open = true
+    await settle()
+    assert.match(panel.textContent, /测试调用方 · 渠道 A/)
+    assert.match(panel.textContent, /生成中 · 1 轮/)
+    window.confirm = () => true
+    button('断开').click()
+    await settle()
+    assert.equal(button('断开'), undefined)
+    assert.equal(calls.includes('/admin/api/responses-connections/socket-1'), true)
+    assert.equal(calls.filter(url => url === '/admin/api/responses-connections').length, 2)
+  })
+
   it('列表展示范围摘要，打开编辑表单后加载一次目录', async () => {
     await mount()
     assert.match(document.querySelector('tbody').textContent, /渠道.*2.*模型.*2/)
@@ -131,7 +177,7 @@ describe('真实调用方密钥视图访问范围行为', () => {
 
   it('编辑回显树形勾选，保存完整范围和原有额度字段', async () => {
     await mount(); await edit(); await expandAll()
-    assert.equal(document.querySelectorAll('.modal select').length, 0)
+    assert.equal(document.querySelectorAll('.modal fieldset select').length, 0)
     assert.equal(checkedCount(), 6)
     assert.equal(document.querySelectorAll('.modal [role="radiogroup"]').length, 2)
     assert.match(document.querySelector('.modal').textContent, /最终可调用的模型与密钥取以上两个维度的交集/)

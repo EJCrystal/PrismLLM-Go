@@ -2,7 +2,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { JSDOM } from 'jsdom'
 import { api } from '../src/api'
-import { requestLogCustomRange, requestLogPresetRange, shouldOpenRequestLog } from '../src/utils/requestLogQuery'
+import { logViewState, readLogViewState, requestLogCustomRange, requestLogPresetRange, shouldOpenRequestLog } from '../src/utils/requestLogQuery'
 import { requestLogOutcome } from '../src/utils/requestLogDisplay'
 
 describe('request log server queries', () => {
@@ -12,6 +12,15 @@ describe('request log server queries', () => {
     assert.deepEqual(requestLogPresetRange('last15m', now), { from: now - 900_000, to: now })
     assert.deepEqual(requestLogPresetRange('last1h', now), { from: now - 3_600_000, to: now })
     assert.deepEqual(requestLogPresetRange('all', now), {})
+  })
+
+  it('保留报表的精确边界、协议和模型，并忽略链接中的游标与未知参数', () => {
+    const filters = { from: 1234, to: 59999, protocol: 'gemini', clientKeyId: 'test', upstreamModel: 'private', errorCode: '502' }
+    const encoded = logViewState(filters, 'custom')
+    const restored = readLogViewState({ ...encoded, limit: '1000', beforeId: '500', ignored: 'x' })
+    assert.deepEqual(restored.filters, { ...filters, outcome: undefined })
+    assert.deepEqual(logViewState(filters, 'last24h').from, undefined)
+    assert.equal(readLogViewState({ preset: 'custom', from: 'invalid', to: '8' }).preset, 'last24h')
   })
 
   it('includes the complete selected ending minute and rejects invalid ranges', () => {
@@ -24,6 +33,7 @@ describe('request log server queries', () => {
   it('keeps server outcomes authoritative and handles legacy outcomes consistently', () => {
     assert.equal(requestLogOutcome({ statusCode: 200, errorCode: 'stream_interrupted' }), 'failed')
     assert.equal(requestLogOutcome({ statusCode: 499 }), 'cancelled')
+    assert.equal(requestLogOutcome({ statusCode: 200, errorCode: 'responses_cancelled' }), 'cancelled')
     assert.equal(requestLogOutcome({ statusCode: 200, outcome: 'recovered' }), 'recovered')
     assert.equal(requestLogOutcome({ statusCode: 302 }), 'other')
     assert.equal(requestLogOutcome({ statusCode: 200, attempts: [{ skipped: true, statusCode: 503 }] }), 'success')
@@ -40,7 +50,7 @@ describe('request log server queries', () => {
       urls.push(new URL(url, 'http://localhost'))
       return new Response(JSON.stringify(url.includes('filter-options') ? { channels: [], models: [], statuses: [] } : []))
     }
-    const query = { from: 0, to: 200, q: '%_ + 中文', channelId: '__unrouted__', model: 'model/name', httpStatus: '2xx', outcome: 'failed' }
+    const query = { from: 0, to: 200, q: '%_ + 中文', requestId: 'A+1', traceId: 'a'.repeat(32), channelId: '__unrouted__', model: 'model/name', httpStatus: '2xx', outcome: 'failed' }
     await api.listRequestLogs({ ...query, limit: 25, beforeId: 50 })
     await api.listRequestLogFilterOptions(query)
     for (const [key, value] of Object.entries({ ...query, limit: 25, beforeId: 50 })) assert.equal(urls[0].searchParams.get(key), String(value))

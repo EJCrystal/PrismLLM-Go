@@ -201,7 +201,7 @@ func (e *streamEncoder) callDelta(p part) error {
 func (e *streamEncoder) buffer(block *outputBlock, text string) error {
 	e.buffered += len(text)
 	if e.buffered > maxStreamState {
-		return e.fail(ErrEventTooLarge)
+		return e.fail(ErrEventTooLarge, false)
 	}
 	block.content.WriteString(text)
 	return nil
@@ -369,9 +369,9 @@ func (e *streamEncoder) complete(finish reason) error {
 	return nil
 }
 
-func (e *streamEncoder) fail(cause error) error {
+func (e *streamEncoder) fail(cause error, emitBeforeContent bool) error {
 	// Before any output the caller can still retry or select a normal HTTP error.
-	if !e.started {
+	if !e.started && !emitBeforeContent {
 		return cause
 	}
 	message := "upstream stream interrupted"

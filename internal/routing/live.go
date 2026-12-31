@@ -14,18 +14,17 @@ import (
 func (c Candidate) liveView(i int) fields {
 	view := c.identity()
 	view["score"] = c.breakdown
-	view["position"] = c.rank
+	view["position"] = i
+	if c.rank > 0 && c.rank < unpreferredRank {
+		view["preferredRank"] = c.rank
+	}
 	view["order"] = i
 	view["protocols"] = c.Protocols
 	return view
 }
 
 func (rt *Router) liveRouting(w http.ResponseWriter, r *http.Request, routes map[string]*Route) {
-	cooling, err := Cooldowns(r.Context(), rt.db)
-	if err != nil {
-		httpapi.DBError(w, err)
-		return
-	}
+	cooling := rt.Cooldowns()
 	items := []fields{}
 	now := time.Now().UnixMilli()
 	for id, route := range routes {
@@ -61,10 +60,7 @@ func (rt *Router) liveRouting(w http.ResponseWriter, r *http.Request, routes map
 				}
 			}
 			latest = max(latest, last)
-			if reason := c.Selectable(); reason != "" || c.Policy.Disabled {
-				if reason == "" {
-					reason = "route_disabled"
-				}
+			if reason := c.Selectable(); reason != "" {
 				view["state"] = "skipped"
 				view["skipReason"] = reason
 			}
