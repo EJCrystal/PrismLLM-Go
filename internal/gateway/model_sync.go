@@ -70,7 +70,9 @@ func (s *Server) runModelSync(ctx context.Context) {
 				workers <- struct{}{}
 				pending.Go(func() {
 					defer func() { <-workers }()
-					if err := s.syncKeyModels(ctx, c, k); err != nil && ctx.Err() == nil {
+					if err := s.syncKeyModels(ctx, c, k); err == nil {
+						s.admin.ProvidersChanged()
+					} else if ctx.Err() == nil {
 						log.Printf("model synchronization failed for channel key %s (%T)", k.ID, err)
 					}
 				})
@@ -94,6 +96,13 @@ func (s *Server) syncKeyModels(parent context.Context, source channel.Channel, k
 	if err != nil {
 		return err
 	}
+	var proxyRevision int64
+	if key.EgressProxyID != "" {
+		err = s.db.QueryRowContext(ctx, "SELECT revision FROM channel_egress_proxies WHERE id=$1", key.EgressProxyID).Scan(&proxyRevision)
+		if err != nil {
+			return err
+		}
+	}
 	models, err := s.fetchModels(ctx, source, secret, key.EgressProxyID, modelProtocols(source), true)
 	if err != nil {
 		return err
@@ -114,6 +123,17 @@ func (s *Server) syncKeyModels(parent context.Context, source channel.Channel, k
 	if err != nil {
 		return err
 	}
+	// Lock the shared proxy until commit, including when its ID stayed the same.
+	if key.EgressProxyID != "" {
+		var unchanged bool
+		err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM channel_egress_proxies WHERE id=$1 AND revision=$2 FOR SHARE)", key.EgressProxyID, proxyRevision).Scan(&unchanged)
+		if err != nil {
+			return err
+		}
+		if !unchanged {
+			return channel.Issue{Status: 409, Code: "model_sync_source_changed", Message: "同步期间出口代理已变化，请刷新后重试"}
+		}
+	}
 	current, ok := c.Key(key.ID)
 	if !ok || !c.Enabled || c.BaseURL != source.BaseURL || c.AuthType != source.AuthType || !slices.Equal(c.Protocols, source.Protocols) ||
 		!maps.Equal(c.ProtocolAuthTypes, source.ProtocolAuthTypes) || !maps.Equal(c.ProtocolBaseURLs, source.ProtocolBaseURLs) ||
@@ -122,6 +142,9 @@ func (s *Server) syncKeyModels(parent context.Context, source channel.Channel, k
 	}
 	now := time.Now().UnixMilli()
 	if !slices.Equal(fresh, key.Models) {
+		if err = pruneDormantProtocols(ctx, tx, c); err != nil {
+			return err
+		}
 		if err = replaceKeyModels(ctx, tx, key.ID, fresh); err != nil {
 			return err
 		}

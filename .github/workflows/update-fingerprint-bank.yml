@@ -1,0 +1,117 @@
+name: Update fingerprint bank
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Upstream lm-detector ref to use
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fingerprint-bank-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SOURCE_REF: ${{ inputs.source_ref || 'main' }}
+      UPDATE_BRANCH: automation/update-fingerprint-bank
+      BANK: internal/detection/fingerprint
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.x'
+      - name: Prepare update branch
+        env:
+          GH_TOKEN: ${{ secrets.PR_AGENT_TRIGGER_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo '::error::Set PR_AGENT_TRIGGER_TOKEN to push an update branch that triggers CI.'
+            exit 1
+          fi
+          gh auth setup-git
+          git fetch origin main
+          # Fetch an existing branch so force-with-lease can detect concurrent updates.
+          if git ls-remote --exit-code --heads origin "$UPDATE_BRANCH"; then
+            git fetch origin "refs/heads/$UPDATE_BRANCH:refs/remotes/origin/$UPDATE_BRANCH"
+          else
+            status=$?
+            if [ "$status" -ne 2 ]; then
+              exit "$status"
+            fi
+          fi
+          git switch --force-create "$UPDATE_BRANCH" origin/main
+      - name: Validate updater and merge guard
+        run: |
+          python3 .github/scripts/test_fingerprint_bank_update.py
+          python3 .github/scripts/test_wait_and_merge_pr.py
+      - name: Validate upstream bank and detector fixtures
+        run: |
+          python3 scripts/update_fingerprint_bank.py --ref "$SOURCE_REF"
+          go test -count=1 "./$BANK"
+      - name: Commit and open pull request
+        id: open_pr
+        env:
+          # A separate token triggers CI for the branch and PR.
+          GH_TOKEN: ${{ secrets.PR_AGENT_TRIGGER_TOKEN }}
+        run: |
+          if git diff --quiet -- "$BANK/models.json" "$BANK/shared_detector.bin"; then
+            echo 'Fingerprint bank is already up to date.'
+            exit 0
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo '::error::Set PR_AGENT_TRIGGER_TOKEN to push the update branch and open a PR.'
+            exit 1
+          fi
+          gh auth setup-git
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add "$BANK/models.json" "$BANK/shared_detector.bin"
+          git commit -m 'chore(fingerprint): update detector bank'
+          git push --force-with-lease origin "HEAD:refs/heads/$UPDATE_BRANCH"
+          pr="$(gh pr list --head "$UPDATE_BRANCH" --base main --json number --jq '.[0].number')"
+          if [ -z "$pr" ]; then
+            body_file="$(mktemp)"
+            echo "Updated from Ikaleio/lm-detector ref $SOURCE_REF. Validated detector metadata and Go reference fixtures." > "$body_file"
+            gh pr create --base main --head "$UPDATE_BRANCH" \
+              --title 'chore(fingerprint): update detector bank' \
+              --body-file "$body_file"
+            pr="$(gh pr list --head "$UPDATE_BRANCH" --base main --json number --jq '.[0].number')"
+          fi
+          if [ -z "$pr" ]; then
+            echo '::error::Cannot determine the update pull request number.'
+            exit 1
+          fi
+          echo "pr_number=$pr" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Wait for checks and merge pull request
+        if: steps.open_pr.outputs.pr_number != ''
+        env:
+          GH_TOKEN: ${{ secrets.PR_AGENT_TRIGGER_TOKEN }}
+          PR_NUMBER: ${{ steps.open_pr.outputs.pr_number }}
+          PR_HEAD_SHA: ${{ steps.open_pr.outputs.head_sha }}
+        run: |
+          git switch --detach
+          python3 .github/scripts/wait_and_merge_pr.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --pr "$PR_NUMBER" \
+            --head-sha "$PR_HEAD_SHA" \
+            --required-check "Test Go and PostgreSQL" \
+            --required-check "Test and build frontend" \
+            --required-check "Validate monitoring and workflow" \
+            --required-check "Check migration immutability" \
+            --timeout 2700 \
+            --interval 30

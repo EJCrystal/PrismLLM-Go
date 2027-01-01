@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"slices"
@@ -34,6 +35,8 @@ func (t *proxyTurn) candidates(ctx context.Context) ([]routing.Candidate, *proxy
 	}
 	var pool []routing.Candidate
 	var allowed, supported, wsRejected bool
+	var retryAt int64
+	now := time.Now().UnixMilli()
 	for _, c := range route.Pool {
 		if !client.AllowsRoute(c.Channel.ID, c.Key.ID, c.Channel.RequestPassthrough) {
 			continue
@@ -43,7 +46,13 @@ func (t *proxyTurn) candidates(ctx context.Context) ([]routing.Candidate, *proxy
 			continue
 		}
 		supported = true
-		if c.Selectable() != "" || c.Policy.Disabled {
+		if !c.Channel.Enabled || c.Policy.Disabled {
+			continue
+		}
+		if !c.Key.Routable(now) {
+			if at := c.Key.RecoveryAt(); at > now && (retryAt == 0 || at < retryAt) {
+				retryAt = at
+			}
 			continue
 		}
 		if t.ws != nil && !t.ws.eligible(c) {
@@ -52,17 +61,13 @@ func (t *proxyTurn) candidates(ctx context.Context) ([]routing.Candidate, *proxy
 		}
 		c.Target = l.Protocol
 		if !slices.Contains(c.Protocols, l.Protocol) {
-			for _, p := range []string{protocol.Chat, protocol.Responses, protocol.Messages, protocol.Gemini} {
-				if slices.Contains(c.Protocols, p) {
-					c.Target = p
-					break
-				}
-			}
+			c.Target = c.Protocols[0]
 		}
 		pool = append(pool, c)
 	}
 	switch {
 	case len(pool) > 0:
+		t.affinity = route.AffinityKey(client.ID, t.affinity)
 		return pool, nil
 	case !allowed && len(route.Pool) > 0:
 		return nil, failure(403, "route_access_denied", "调用方密钥无权使用此模型的渠道或密钥")
@@ -73,7 +78,11 @@ func (t *proxyTurn) candidates(ctx context.Context) ([]routing.Candidate, *proxy
 	case wsRejected:
 		return nil, failure(400, "websocket_not_supported", "该模型没有启用原生 Responses WebSocket 透传的渠道")
 	default:
-		return nil, failure(503, "model_credentials_unavailable", "该模型当前没有可用的上游凭据")
+		unavailable := failure(503, "model_credentials_unavailable", "该模型当前没有可用的上游凭据")
+		if retryAt > 0 {
+			unavailable.retryAfter = time.Until(time.UnixMilli(retryAt))
+		}
+		return nil, unavailable
 	}
 }
 
@@ -97,12 +106,12 @@ func (t *proxyTurn) route(ctx context.Context, pool []routing.Candidate) *proxyF
 			s.telemetry.KeyOutcomeWait(result, time.Since(started))
 		}
 	}
-	s.routing.Schedule(pool, l.Protocol, l.Stream, t.affinity, nil, true)
 	if len(blocked) == 0 {
 		regular = pool
 	} else {
-		s.routing.Schedule(regular, l.Protocol, l.Stream, t.affinity, nil, true)
+		s.routing.Schedule(pool, l.Protocol, l.Stream, "", nil)
 	}
+	version := s.routing.Schedule(regular, l.Protocol, l.Stream, t.affinity, nil)
 	t.trace = s.routing.StartTrace(regular, l)
 	markCooldown := func(c routing.Candidate) {
 		s.telemetry.CooldownSkipped(c.Channel.Name)
@@ -115,6 +124,7 @@ func (t *proxyTurn) route(ctx context.Context, pool []routing.Candidate) *proxyF
 	}
 	budget := max(1, config.Int("MAX_ATTEMPTS", 2))
 	var last, localFailure *proxyFailure
+	var pendingQuota *proxyFailure
 	lastAttemptIndex := -1
 	try := func(candidates []routing.Candidate, fallback bool) (*proxyFailure, bool) {
 		for i, c := range candidates {
@@ -134,14 +144,18 @@ func (t *proxyTurn) route(ctx context.Context, pool []routing.Candidate) *proxyF
 			canFailOver := budget > 1 && (i+1 < len(candidates) || !fallback && len(blocked) > 0)
 			f := t.attempt(ctx, c, &a, permit, canFailOver)
 			l.Attempts = append(l.Attempts, a)
+			if !a.Skipped {
+				s.routing.RecordAffinity(t.affinity, version, c, f == nil && a.ErrorCode == "")
+			}
 			if f == nil {
-				if a.ErrorCode == "" {
-					s.routing.Remember(t.affinity, c.ID())
-				}
 				return nil, true
 			}
 			if a.Skipped {
 				t.trace.Attempt(c, a.SkipReason)
+				if f.code == "quota_settlement_pending" {
+					pendingQuota = f
+					continue
+				}
 				if localFailure == nil || f.retryAfter > 0 && (localFailure.retryAfter == 0 || f.retryAfter < localFailure.retryAfter) {
 					localFailure = f
 				}
@@ -173,6 +187,9 @@ func (t *proxyTurn) route(ctx context.Context, pool []routing.Candidate) *proxyF
 	if last != nil {
 		return t.replayChatError(ctx, last, lastAttemptIndex)
 	}
+	if pendingQuota != nil {
+		return pendingQuota
+	}
 	if localFailure != nil {
 		return localFailure
 	}
@@ -201,7 +218,7 @@ func (t *proxyTurn) attempt(ctx context.Context, c routing.Candidate, a *request
 			return failure(503, "model_credentials_unavailable", "当前凭据已不可用")
 		}
 	}
-	body, stream := l.Body, l.Stream
+	body, stream := t.body, l.Stream
 	var forwarding requestlog.Forwarding
 	req, f := t.prepare(ctx, c, body, stream, &forwarding)
 	if f != nil {
@@ -267,6 +284,13 @@ func (t *proxyTurn) attempt(ctx context.Context, c routing.Candidate, a *request
 	}
 	lease, err := s.usage.Reserve(ctx, c.Key.ID, true)
 	if err != nil {
+		if ctx.Err() != nil {
+			return t.interruption(ctx)
+		}
+		if errors.Is(err, usage.ErrSettlementPending) {
+			a.Skipped, a.SkipReason = true, "key_quota_settlement_pending"
+			return failure(503, "quota_settlement_pending", "用量结算正在恢复，请稍后重试")
+		}
 		return storageFailure(err)
 	}
 	if lease.Blocked {

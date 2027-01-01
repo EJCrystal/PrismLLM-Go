@@ -27,7 +27,7 @@ func (s *Server) registerChannels(mux *http.ServeMux) {
 	mux.HandleFunc("POST /admin/api/channels/model-discovery", s.discoverModels)
 	mux.HandleFunc("POST /admin/api/channels/{id}/keys/{keyId}/models/refresh", s.refreshKeyModels)
 	mux.HandleFunc("POST /admin/api/channels/{id}/probe-protocols", s.probeProtocols)
-	mux.HandleFunc("GET /admin/api/quota-providers", quotaProviders)
+	mux.HandleFunc("GET /admin/api/quota-providers", s.quotaProviders)
 	mux.HandleFunc("PUT /admin/api/channels/{id}/quota-settings", s.saveChannelQuota)
 	mux.HandleFunc("PUT /admin/api/channels/{id}/keys/{keyId}/quota-settings", s.saveChannelQuota)
 	mux.HandleFunc("POST /admin/api/channels/{id}/quota", s.queryChannelQuota)

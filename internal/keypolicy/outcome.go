@@ -30,6 +30,9 @@ func (s *Service) LeaseProbe(ctx context.Context, channelID string, k *channel.K
 	now := time.Now().UnixMilli()
 	lease := max(time.Minute, config.Milliseconds("FIRST_TOKEN_TIMEOUT_MS", 120000)+5*time.Second, config.Milliseconds("TOTAL_TIMEOUT_MS", 600000)+5*time.Second)
 	until := now + lease.Milliseconds()
+	if persistent := config.Milliseconds("PERSISTENT_TOTAL_TIMEOUT_MS", 0); persistent > 0 {
+		until = max(until, now+persistent.Milliseconds()+5000)
+	}
 	result, err := s.db.ExecContext(ctx, `update channel_keys set probe_until=$1,state_version=state_version+1
         where id=$2 and channel_id=$3 and state='AUTO_TEMPORARY' and state_version=$4 and config_version=$5
         and auto_disable_until<=$6 and (probe_until is null or probe_until<=$6)`,
@@ -104,7 +107,7 @@ func signalForAttempt(a *requestlog.Attempt, body string, probing bool) (outcome
 	status := a.UpstreamErrorStatusCode
 	upstreamCode := a.UpstreamErrorCode
 	switch a.ErrorCode {
-	case "upstream_error", "chat_failed":
+	case "upstream_error", "chat_failed", "messages_failed", "gemini_failed":
 		if a.StatusCode != 0 && (status != 0 || a.ErrorCode == "chat_failed") {
 			status = a.StatusCode
 		}
@@ -224,8 +227,8 @@ func (s *Service) applyOutcome(ctx context.Context, event outcomeEvent, canDisab
 	var state, keyName string
 	var disableUntil *int64
 	err = tx.QueryRowContext(ctx, `select state,name,auto_disable_until from channel_keys
-  where id=$1 and channel_id=$2 and state_version=$3 and config_version=$4 and probe_until is not distinct from $5 for update`,
-		event.KeyID, event.ChannelID, event.StateVersion, event.ConfigVersion, event.ProbeUntil).Scan(&state, &keyName, &disableUntil)
+  where id=$1 and channel_id=$2 and state_version=$3 and ($6 or config_version=$4) and probe_until is not distinct from $5 for update`,
+		event.KeyID, event.ChannelID, event.StateVersion, event.ConfigVersion, event.ProbeUntil, event.legacy).Scan(&state, &keyName, &disableUntil)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}

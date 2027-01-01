@@ -261,6 +261,18 @@ func (s *Server) saveChannel(w http.ResponseWriter, r *http.Request) {
 	s.respondChannel(w, r, id, status)
 }
 
+// pruneDormantProtocols preserves supported overrides in their configured order.
+// An empty intersection inherits the channel protocols on reactivation.
+func pruneDormantProtocols(ctx context.Context, tx *sql.Tx, c channel.Channel) error {
+	_, err := tx.ExecContext(ctx, `UPDATE channel_models m SET protocols=(
+        SELECT string_agg(p, ',' ORDER BY position_index)
+        FROM unnest(string_to_array(m.protocols,',')) WITH ORDINALITY AS item(p, position_index)
+        WHERE p=ANY($2::text[]))
+        WHERE channel_id=$1 AND NOT catalog_active AND protocols IS NOT NULL
+        AND NOT (string_to_array(protocols,',') <@ $2::text[])`, c.ID, c.Protocols)
+	return err
+}
+
 func (s *Server) writeChannel(ctx context.Context, tx *sql.Tx, c channel.Channel, req channelRequest, mappings []channel.Model, creating, configChanged bool) ([]string, error) {
 	if req.EgressProxies != nil {
 		changed, err := s.importEgress(ctx, tx, c.ID, req.EgressProxies, req.Keys, creating)
@@ -279,6 +291,9 @@ func (s *Server) writeChannel(ctx context.Context, tx *sql.Tx, c channel.Channel
 		c.ID, c.Name, c.BaseURL, c.AuthType, strings.Join(c.Protocols, ","), c.Enabled, string(auth), string(urls), string(overrides),
 		c.RequestPassthrough, string(headers), c.ResponsesWebSocket, time.Now().UnixMilli())
 	if err != nil {
+		return nil, err
+	}
+	if err := pruneDormantProtocols(ctx, tx, c); err != nil {
 		return nil, err
 	}
 	if req.Quota != nil {

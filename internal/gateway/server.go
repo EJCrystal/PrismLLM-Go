@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 	"github.com/EJCrystal/PrismLLM-Go/internal/credential"
 	"github.com/EJCrystal/PrismLLM-Go/internal/detection"
 	"github.com/EJCrystal/PrismLLM-Go/internal/durable"
+	"github.com/EJCrystal/PrismLLM-Go/internal/extension"
 	"github.com/EJCrystal/PrismLLM-Go/internal/health"
 	"github.com/EJCrystal/PrismLLM-Go/internal/keypolicy"
 	"github.com/EJCrystal/PrismLLM-Go/internal/metrics"
@@ -40,16 +42,18 @@ import (
 type fields = map[string]any
 
 type Server struct {
-	db                 *sql.DB
-	ctx                context.Context
-	trusted            []netip.Prefix
-	transport          *http.Transport
-	telemetry          *metrics.Registry
-	sockets            *socketSessions
-	channelQuotas      channelQuotaCache
-	syncingModels      sync.Map
-	stopping           atomic.Bool
-	requests, failures atomic.Uint64
+	totalTimeout, persistentTimeout time.Duration
+	db                              *sql.DB
+	ctx                             context.Context
+	trusted                         []netip.Prefix
+	transport                       *http.Transport
+	telemetry                       *metrics.Registry
+	sockets                         *socketSessions
+	channelQuotas                   channelQuotaCache
+	quotaPlugins                    extension.Registry
+	syncingModels                   sync.Map
+	stopping                        atomic.Bool
+	requests, failures              atomic.Uint64
 
 	vault         *credential.Vault
 	admin         *admin.Service
@@ -78,6 +82,15 @@ func newServer(ctx context.Context, db *sql.DB, key []byte) (*Server, error) {
 	transport.MaxIdleConnsPerHost = 64
 	transport.Proxy = nil
 	s := &Server{db: db, ctx: ctx, transport: transport, vault: vault, telemetry: metrics.New()}
+	s.totalTimeout = config.Milliseconds("TOTAL_TIMEOUT_MS", 600000)
+	s.persistentTimeout = s.totalTimeout
+	if raw := strings.TrimSpace(os.Getenv("PERSISTENT_TOTAL_TIMEOUT_MS")); raw != "" {
+		ms, parseErr := strconv.ParseInt(raw, 10, 64)
+		if parseErr != nil || ms <= 0 || ms > (1<<63-1)/int64(time.Millisecond) {
+			return nil, errors.New("PERSISTENT_TOTAL_TIMEOUT_MS 必须为可换算为纳秒的正整数")
+		}
+		s.persistentTimeout = time.Duration(ms) * time.Millisecond
+	}
 	s.sockets, err = newSocketSessions(s.telemetry)
 	if err != nil {
 		return nil, err
@@ -98,7 +111,7 @@ func newServer(ctx context.Context, db *sql.DB, key []byte) (*Server, error) {
 		s.trusted = append(s.trusted, prefix)
 	}
 	s.routing = routing.New(db)
-	s.admin = admin.New(ctx, db, s.sourceIP, s.routing)
+	s.admin = admin.New(ctx, db, directIP, s.routing)
 	s.admin.SetMetrics(s.telemetry)
 	s.admin.EnableAuditJournal(vault)
 	s.clients = client.New(db, s.routing)
@@ -122,14 +135,24 @@ func newServer(ctx context.Context, db *sql.DB, key []byte) (*Server, error) {
 		return nil, err
 	}
 	s.detection = detection.New(ctx, db, s.checkModel, judgeClient)
+	s.quotaPlugins = extension.Load(config.String("QUOTA_PLUGIN_DIR", "plugins"), "new-api", "sub2api")
+	for _, failure := range s.quotaPlugins.Failures {
+		log.Printf("quota plugin %q: %s", failure.Source, failure.Message)
+	}
 	return s, nil
 }
 
-func (s *Server) sourceIP(r *http.Request) string {
+// directIP identifies the network peer for administrative audit records.
+func directIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
+	return host
+}
+
+func (s *Server) sourceIP(r *http.Request) string {
+	host := directIP(r)
 	ip, err := netip.ParseAddr(host)
 	if err != nil {
 		return ""
@@ -209,7 +232,7 @@ func (s *Server) Handler() http.Handler {
 			h.Set("Access-Control-Allow-Credentials", "true")
 			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Api-Key, X-Goog-Api-Key, X-CSRF-Token, Anthropic-Version, Anthropic-Beta, traceparent, X-Prompt-Cache-Key, X-Codex-Turn-State")
-			h.Set("Access-Control-Expose-Headers", "X-Request-Id, traceparent, X-Trace-Id, X-Prism-Error-Code, Retry-After, X-Codex-Turn-State, X-Reasoning-Included")
+			h.Set("Access-Control-Expose-Headers", "X-Request-Id, traceparent, X-Trace-Id, X-Prism-Error-Code, X-Prism-Provider-Version, Retry-After, X-Codex-Turn-State, X-Reasoning-Included")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusOK)
 				return
@@ -223,6 +246,11 @@ func Run(ctx context.Context) error {
 	if err := config.LoadDotEnv(); err != nil {
 		return err
 	}
+	recoveryMS, err := strconv.Atoi(config.String("KEY_AUTO_RECOVERY_INTERVAL_MS", "30000"))
+	if err != nil || recoveryMS < 1000 || recoveryMS > 3600000 {
+		return errors.New("KEY_AUTO_RECOVERY_INTERVAL_MS must be between 1000 and 3600000")
+	}
+	recoveryInterval := time.Duration(recoveryMS) * time.Millisecond
 	key, err := base64.StdEncoding.DecodeString(os.Getenv("GATEWAY_MASTER_KEY"))
 	if err != nil || len(key) != 32 {
 		return errors.New("GATEWAY_MASTER_KEY requires 32 bytes encoded as base64")
@@ -241,9 +269,13 @@ func Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := s.replayLegacy(ctx, durable.Directory()); err != nil {
+		return err
+	}
 	if err := s.routing.RestoreCooldowns(ctx); err != nil {
 		return fmt.Errorf("restore routing cooldowns: %w", err)
 	}
+	s.routing.RefreshHistory(ctx)
 	if err = s.admin.Bootstrap(ctx); err != nil {
 		return err
 	}
@@ -272,10 +304,15 @@ func Run(ctx context.Context) error {
 	go s.logs.ScheduleCleanup(ctx)
 	go s.health.IndexHistorical(ctx)
 	go s.routing.RunHistory(ctx)
+	recoveryCtx, stopRecovery := context.WithCancel(ctx)
+	journals.Go(func() { s.runKeyRecovery(recoveryCtx, recoveryInterval) })
+	defer stopRecovery()
 	go s.runModelSync(ctx)
 	go s.detection.Resume(ctx)
 	go s.upstream.RunHeaderRefresh(ctx)
-	go s.notifications.Run(ctx)
+	go s.runReferenceRefresh(ctx)
+	// Keep accepting observations until the HTTP and socket producers have drained.
+	journals.Go(func() { s.notifications.Run(journalCtx) })
 	log.Printf("PrismLLM-Go listening on %s", listener.Addr())
 	select {
 	case err = <-done:

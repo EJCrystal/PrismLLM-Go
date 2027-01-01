@@ -26,6 +26,7 @@ type outcomeEvent struct {
 	StateVersion, ConfigVersion     int64
 	ProbeUntil                      *int64
 	Signal                          outcomeSignal
+	legacy                          bool // Kotlin payloads only carry the key state version.
 }
 
 func (e outcomeEvent) filename() string {

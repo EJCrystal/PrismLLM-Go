@@ -16,6 +16,11 @@ describe('API 契约的运行时形状', () => {
     assert.equal(error instanceof Error, true)
   })
 
+  it('请求取消缺少服务端提示时展示取消文案并保留状态码和错误码', async t => {
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ error: { code: 'responses_cancelled' } }, { status: 400 }))
+    await assert.rejects(api.listChannels(), { name: 'ApiError', message: '客户端取消', status: 400, code: 'responses_cancelled' })
+  })
+
   it('列表端点的成功响应必须提供 JSON 数组；空响应归一为空数组', async (t) => {
     const originalFetch = globalThis.fetch
     const responses = [
@@ -39,6 +44,24 @@ describe('API 契约的运行时形状', () => {
     })
   })
 
+  it('提供商和两份价格分别传回快照版本，兼容缺少版本头的响应', async t => {
+    const versions = []
+    const onProviderVersion = version => versions.push(version)
+    const headers = {
+      '/admin/api/channels': { 'X-Prism-Provider-Version': 'app:1' },
+      '/admin/api/model-prices': { 'X-Prism-Provider-Version': 'app:2' },
+      '/admin/api/model-default-prices': {},
+    }
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      assert.equal('onProviderVersion' in options, false)
+      return new Response('[]', { headers: headers[url] })
+    })
+    for (const read of [api.listChannels, api.listModelPrices, api.listModelDefaultPrices]) {
+      assert.deepEqual(await read({ onProviderVersion }), [])
+    }
+    assert.deepEqual(versions, ['app:1', 'app:2', null])
+  })
+
   it('审计查询把所有筛选项和游标一并传给服务端', async (t) => {
     const originalFetch = globalThis.fetch
     let requestedUrl = ''
@@ -59,6 +82,26 @@ describe('API 契约的运行时形状', () => {
     assert.equal(params.get('actor'), 'admin-user')
     assert.equal(params.get('action'), 'channel.update')
     assert.equal(params.get('result'), 'success')
+  })
+
+  it('运行快照和用量报表使用管理接口，仅环比请求携带精简参数', async t => {
+    const requests = []
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      assert.equal(options.method ?? 'GET', 'GET')
+      requests.push(new URL(url, 'http://localhost'))
+      return Response.json({ sampledAt: 42 })
+    })
+    assert.equal((await api.getRuntimeStatus()).sampledAt, 42)
+    const filters = { from: 0, to: 999, model: 'vendor/model+a', clientKeyId: 'client', channelId: 'ch', protocol: 'CHAT', timezoneOffsetMinutes: -480 }
+    await api.getUsageReport(filters)
+    await api.getUsageReport({ ...filters, summaryOnly: true })
+    const [status, full, summary] = requests
+    assert.equal(status.pathname + status.search, '/admin/api/runtime-status')
+    assert.equal(full.pathname, '/admin/api/usage-report')
+    assert.equal(summary.pathname, full.pathname)
+    const params = Object.fromEntries(new URLSearchParams(filters))
+    assert.deepEqual(Object.fromEntries(full.searchParams), params)
+    assert.deepEqual(Object.fromEntries(summary.searchParams), { ...params, summaryOnly: 'true' })
   })
 
   it('在途快照请求向 fetch 透传取消信号', async context => {

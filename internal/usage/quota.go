@@ -11,6 +11,9 @@ import (
 	"github.com/EJCrystal/PrismLLM-Go/internal/notification"
 )
 
+// ErrSettlementPending means admission could not settle the current quota window.
+var ErrSettlementPending = errors.New("quota settlement pending")
+
 // Lease identifies the quota ledger and reset window chosen at admission.
 // It is also stored with pending usage-v1 journal events for exact replay.
 type Lease struct {
@@ -39,9 +42,6 @@ func (l Lease) ledger() (table, column string) {
 // Reserve checks pending charges and reserves one daily request when a limit applies.
 func (s *Service) Reserve(ctx context.Context, keyID string, channel bool) (Lease, error) {
 	l := Lease{KeyID: keyID, Channel: channel}
-	if err := s.replayPending(ctx, keyID); err != nil {
-		return l, err
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return l, err
@@ -68,11 +68,24 @@ func (s *Service) Reserve(ctx context.Context, keyID string, channel bool) (Leas
 	if err != nil {
 		return l, err
 	}
-	if !enabled || (limit == nil && tokens == nil && cost == nil) {
-		if channel {
-			l.KeyID = ""
-		}
+	hasDailyLimit := enabled && (limit != nil || tokens != nil || cost != nil)
+	if channel && !hasDailyLimit {
+		l.KeyID = ""
 		return l, nil
+	}
+	if err := s.replayWindow(ctx, tx, window(l)); err != nil {
+		if s.metrics != nil {
+			stage := "quota"
+			if channel {
+				stage = "channel_quota"
+			}
+			s.metrics.SettlementFailed(stage)
+		}
+		return l, errors.Join(ErrSettlementPending, err)
+	}
+	// Clients still maintain a usage ledger without daily limits.
+	if !hasDailyLimit {
+		return l, tx.Commit()
 	}
 	table, key := l.ledger()
 	// Currency comparisons stay in PostgreSQL's decimal domain.
@@ -106,11 +119,11 @@ func (s *Service) Reserve(ctx context.Context, keyID string, channel bool) (Leas
 	return l, tx.Commit()
 }
 
-func (l Lease) settle(ctx context.Context, tx *sql.Tx, tokens int64, cost string) error {
-	if l.KeyID == "" || l.Blocked {
-		return nil
-	}
-	table, key := l.ledger()
+// settle acquires the same credential lock as Reserve before checking whether
+// admission already applied this charge. The parent receipt replaces the
+// partial receipt atomically, even when the process crashes during replay.
+func (q journalCharge) settle(ctx context.Context, tx *sql.Tx) error {
+	l := q.Lease
 	source := "client_keys"
 	if l.Channel {
 		source = "channel_keys"
@@ -125,6 +138,20 @@ func (l Lease) settle(ctx context.Context, tx *sql.Tx, tokens int64, cost string
 	if err != nil {
 		return err
 	}
+	result, err := tx.ExecContext(ctx, "delete from durable_quota_receipts where event_id=$1", q.receiptID)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 0 {
+		return err
+	}
+	return q.addUsage(ctx, tx)
+}
+
+// addUsage writes the ledger while the transaction holds the credential lock.
+func (c Charge) addUsage(ctx context.Context, tx *sql.Tx) error {
+	l, tokens, cost := c.Lease, c.Tokens, c.Cost
+	table, key := l.ledger()
 	if tokens > 0 || cost != "" {
 		if cost == "" {
 			cost = "0"

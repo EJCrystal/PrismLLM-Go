@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/EJCrystal/PrismLLM-Go/internal/durable"
 )
 
 type journalState struct {
@@ -45,7 +47,7 @@ type StorageStatus struct {
 // StorageReady reports whether the compensation journal can accept writes.
 func (s *Service) StorageReady() bool {
 	s.journal.init.Do(s.refreshStorage)
-	return s.journal.ready.Load()
+	return s.journal.ready.Load() && durable.ReserveAvailable()
 }
 
 // Storage reports the last disk sample plus events waiting for durable confirmation.
@@ -82,6 +84,9 @@ func sampleStorage(dir string) (StorageStatus, error) {
 		return status, err
 	}
 	status.FreeBytes = diskFree(dir)
+	if err := durable.EnsureReserve(durable.Directory(), status.FreeBytes); err != nil {
+		return status, err
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return status, err
@@ -119,18 +124,6 @@ func (s *Service) journalEvent(e usageEvent) error {
 		}
 	}
 	return err
-}
-
-func (s *Service) replayUnpersistedQuota(ctx context.Context, keyID string) error {
-	var err error
-	s.journal.memory.Range(func(_, value any) bool {
-		event := value.(usageEvent)
-		if event.involves(keyID) {
-			_, err = s.apply(ctx, event, false)
-		}
-		return err == nil && ctx.Err() == nil
-	})
-	return errors.Join(err, ctx.Err())
 }
 
 func (s *Service) retryUnpersisted(ctx context.Context) {

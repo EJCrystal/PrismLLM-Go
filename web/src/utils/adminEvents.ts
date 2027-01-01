@@ -1,9 +1,10 @@
-import { shallowRef } from 'vue'
 import { api } from '../api'
+import { ref } from 'vue'
 import type { RuntimeOccupancy } from '../types/api'
 
 export type AdminEvent =
-  | { type: 'ready' | 'providers' | 'request-logs' | 'routing' }
+  | { type: 'ready'; providerVersion?: string }
+  | { type: 'providers' | 'request-logs' | 'routing' }
   | { type: 'occupancy'; occupancy: RuntimeOccupancy }
 
 interface Subscriber {
@@ -11,9 +12,8 @@ interface Subscriber {
   connection: (connected: boolean) => void
 }
 
-export const adminConnection = shallowRef<'idle' | 'connecting' | 'connected'>('idle')
-
 const subscribers = new Set<Subscriber>()
+export const adminConnection = ref<'idle' | 'connecting' | 'connected'>('idle')
 let source: EventSource | null = null
 let connected = false
 let blocked = false
@@ -22,7 +22,7 @@ let lastSessionCheck = 0
 
 function updateConnection(value: boolean): void {
   connected = value
-  adminConnection.value = value ? 'connected' : source ? 'connecting' : 'idle'
+  adminConnection.value = value ? 'connected' : subscribers.size ? 'connecting' : 'idle'
   for (const subscriber of subscribers) subscriber.connection(value)
 }
 
@@ -44,8 +44,8 @@ function startConnection(): void {
   }
   if (source || blocked || !subscribers.size || document.hidden || typeof EventSource === 'undefined') return
   const connection = new EventSource('/admin/api/events', { withCredentials: true })
-  source = connection
   adminConnection.value = 'connecting'
+  source = connection
   const alive = () => {
     clearTimeout(watchdog)
     watchdog = setTimeout(() => {
@@ -55,11 +55,16 @@ function startConnection(): void {
   }
   alive()
   for (const type of ['ready', 'providers', 'request-logs', 'routing'] as const) {
-    connection.addEventListener(type, () => {
+    connection.addEventListener(type, event => {
       if (source !== connection) return
       alive()
-      if (type === 'ready') updateConnection(true)
-      publish({ type })
+      if (type !== 'ready') return publish({ type })
+      updateConnection(true)
+      let version: unknown
+      try {
+        version = JSON.parse((event as MessageEvent).data)?.providerVersion
+      } catch { /* 旧服务或异常帧仍按无版本的握手处理。 */ }
+      publish(typeof version === 'string' && version ? { type, providerVersion: version } : { type })
     })
   }
   connection.addEventListener('occupancy', (event) => {

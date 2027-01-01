@@ -9,8 +9,26 @@ import (
 
 	"github.com/EJCrystal/PrismLLM-Go/internal/detection/fingerprint"
 	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
+	"github.com/EJCrystal/PrismLLM-Go/internal/protocol"
 	"github.com/EJCrystal/PrismLLM-Go/internal/store"
 )
+
+// fingerprintTokens sums each field independently. SQL NULL distinguishes an
+// unreported counter from an explicit zero in the upstream samples.
+func fingerprintTokens(results []Result) [5]sql.NullInt64 {
+	var totals [5]sql.NullInt64
+	for _, sample := range results {
+		u := sample.Usage
+		values := [...]int64{u.Input, u.Output, u.Cached, u.Reasoning, u.Total}
+		for i, field := range [...]protocol.UsageFields{protocol.UsageInput, protocol.UsageOutput, protocol.UsageCached, protocol.UsageReasoning, protocol.UsageTotal} {
+			if u.Fields&field != 0 {
+				totals[i].Int64 += values[i]
+				totals[i].Valid = true
+			}
+		}
+	}
+	return totals
+}
 
 func (s *Service) runFingerprint(ctx context.Context, job detectionJob) (testInsert, error) {
 	detector, err := fingerprint.Load()
@@ -39,11 +57,6 @@ func (s *Service) runFingerprint(ctx context.Context, job detectionJob) (testIns
 		samples = append(samples, fields{"index": i, "expectedCount": challenges[i].Count, "prompt": challenges[i].Prompt, "text": store.Nullable(httpapi.Clip(v.Text, 20000)),
 			"parsedNumbers": diag.Parsed, "minimumNumbers": diag.Minimum, "accepted": diag.Accepted, "statusCode": store.Nullable(v.Status), "latencyMs": v.Latency,
 			"errorMessage": store.Nullable(v.Failure), "reportedModel": store.Nullable(v.Reported)})
-		totals.Usage.Input += v.Usage.Input
-		totals.Usage.Output += v.Usage.Output
-		totals.Usage.Cached += v.Usage.Cached
-		totals.Usage.Reasoning += v.Usage.Reasoning
-		totals.Usage.Total += v.Usage.Total
 		if totals.Status == 0 {
 			totals.Status = v.Status
 		}
@@ -62,15 +75,15 @@ func (s *Service) runFingerprint(ctx context.Context, job detectionJob) (testIns
 	if err != nil {
 		return nil, err
 	}
+	tokens := fingerprintTokens(results)
 	return func(ctx context.Context, tx *sql.Tx) (int64, error) {
 		var id int64
-		u := totals.Usage
 		err := tx.QueryRowContext(ctx, `INSERT INTO fingerprint_test_runs(channel_id,channel_name,channel_key_id,channel_key_name,model,protocol,success,status_code,latency_ms,
             decision,prediction,prediction_name,probability,used_outputs,total_outputs,analysis,samples,error_message,input_tokens,output_tokens,cached_tokens,reasoning_tokens,total_tokens,created_at)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) RETURNING id`,
 			target.Channel.ID, target.Channel.Name, target.Key.ID, target.Key.Name, target.Model, target.Protocol, analysis.Used > 0, store.Nullable(totals.Status), latency,
 			analysis.Decision, analysis.Prediction, analysis.PredictionName, analysis.Probability, analysis.Used, analysis.Total, string(details), string(records), store.Nullable(totals.Failure),
-			u.Input, u.Output, u.Cached, u.Reasoning, u.Total, time.Now().UnixMilli()).Scan(&id)
+			tokens[0], tokens[1], tokens[2], tokens[3], tokens[4], time.Now().UnixMilli()).Scan(&id)
 		return id, err
 	}, nil
 }

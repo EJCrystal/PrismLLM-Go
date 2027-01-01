@@ -205,9 +205,12 @@ func (p window) report(ctx context.Context, windowName string, retentionDays int
 	if err != nil {
 		return nil, err
 	}
-	requests, err := p.requests(ctx)
-	if err != nil {
-		return nil, err
+	var requests map[string]requestStats
+	if !p.compact {
+		requests, err = p.requests(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	summaries := make([]fields, 0, len(channels))
 	var availability []fields
@@ -228,7 +231,9 @@ func (p window) report(ctx context.Context, windowName string, retentionDays int
 			"state": state, "reason": reason,
 			"recent": recent[c.id], "recentAttempts": attempts,
 		}
-		availability = c.availability(item, active, blocks, p.to, p.channel != "")
+		if !p.compact {
+			availability = c.availability(item, active, blocks, p.to, p.channel != "")
+		}
 		summaries = append(summaries, item)
 	}
 	report := fields{

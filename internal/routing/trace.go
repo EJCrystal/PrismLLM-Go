@@ -8,12 +8,6 @@ import (
 	"github.com/EJCrystal/PrismLLM-Go/internal/store"
 )
 
-type sample struct {
-	count, successes int
-	duration, first  int64
-	last             fields
-}
-
 // Trace tracks a request as it moves through candidates. Only the live view is
 // retained by the router, so the request body is released with the caller.
 type Trace struct {
@@ -48,7 +42,7 @@ func (rt *Router) StartTrace(pool []Candidate, entry *requestlog.Entry) *Trace {
 		rt.traces = rt.traces[1:]
 	}
 	rt.traces = append(rt.traces, view)
-	rt.changes.Add(1)
+	rt.traceChanges.Add(1)
 	return &Trace{router: rt, entry: entry, view: view}
 }
 
@@ -64,7 +58,7 @@ func (t *Trace) SetCooldownFallback(pool []Candidate) {
 	defer t.router.mu.Unlock()
 	t.view["fallbackCandidates"] = fallback
 	t.view["updatedAt"] = time.Now().UnixMilli()
-	t.router.changes.Add(1)
+	t.router.traceChanges.Add(1)
 }
 
 // Attempt records a skipped candidate or starts a new upstream attempt.
@@ -78,7 +72,7 @@ func (t *Trace) Attempt(c Candidate, skip string) {
 		row["reason"] = skip
 		row["at"] = now
 		t.view["skipped"] = append(t.view["skipped"].([]fields), row)
-		t.router.changes.Add(1)
+		t.router.traceChanges.Add(1)
 		return
 	}
 	attempts := t.view["attempts"].([]fields)
@@ -92,6 +86,7 @@ func (t *Trace) Attempt(c Candidate, skip string) {
 	}
 	t.view["attempts"] = append(attempts, row)
 	t.view["state"] = "attempting"
+	t.router.traceChanges.Add(1)
 }
 
 // FirstToken publishes the request and attempt latencies while streaming.
@@ -103,7 +98,7 @@ func (t *Trace) FirstToken(requestMs, attemptMs int64) {
 	t.view["updatedAt"] = time.Now().UnixMilli()
 	attempts := t.view["attempts"].([]fields)
 	attempts[len(attempts)-1]["firstTokenMs"] = attemptMs
-	rt.changes.Add(1)
+	rt.traceChanges.Add(1)
 }
 
 // EndAttempt publishes the upstream result and refreshes its scheduling sample.
@@ -117,7 +112,8 @@ func (t *Trace) EndAttempt(c Candidate, a requestlog.Attempt) {
 	if a.ErrorCode == "" {
 		state = "success"
 	}
-	row["finishedAt"] = time.Now().UnixMilli()
+	now := time.Now().UnixMilli()
+	row["finishedAt"] = now
 	row["state"] = state
 	row["statusCode"] = a.Status()
 	row["errorCode"] = store.Nullable(a.ErrorCode)
@@ -127,28 +123,15 @@ func (t *Trace) EndAttempt(c Candidate, a requestlog.Attempt) {
 	if a.ElapsedMs > a.FirstTokenMs {
 		row["tokensPerSecond"] = float64(t.entry.Usage.Output) * 1000 / float64(a.ElapsedMs-a.FirstTokenMs)
 	}
-	id := sampleKey(c.ID(), t.entry.Stream)
+	id := c.ID()
 	v := rt.samples[id]
 	if v == nil {
 		v = &sample{}
 		rt.samples[id] = v
 	}
-	if outcome := a.Outcome(); outcome != "EXCLUDED" {
-		if v.count >= 100 {
-			v.count /= 2
-			v.successes /= 2
-			v.duration /= 2
-			v.first /= 2
-		}
-		v.count++
-		if outcome == "SUCCESS" {
-			v.successes++
-		}
-		v.duration += a.ElapsedMs
-		v.first += a.FirstTokenMs
-	}
+	v.record(a, t.entry.Stream, now)
 	v.last = row
-	rt.changes.Add(1)
+	rt.traceChanges.Add(1)
 }
 
 // ReplayChatAttempt updates the final live attempt without sampling it again.
@@ -161,7 +144,7 @@ func (t *Trace) ReplayChatAttempt(a requestlog.Attempt) {
 		return
 	}
 	attempts[len(attempts)-1]["errorCode"] = a.ErrorCode
-	rt.changes.Add(1)
+	rt.traceChanges.Add(1)
 }
 
 // End finalizes a trace. A request rejected before routing has a nil trace.
@@ -192,5 +175,5 @@ func (t *Trace) End(bytesOut int64) {
 	t.view["outputTokens"] = entry.Usage.Output
 	t.view["totalTokens"] = entry.Usage.Total
 	t.view["bytesOut"] = bytesOut
-	t.router.changes.Add(1)
+	t.router.traceChanges.Add(1)
 }

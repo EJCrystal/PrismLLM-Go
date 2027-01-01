@@ -6,6 +6,26 @@ import (
 	"github.com/EJCrystal/PrismLLM-Go/internal/protocol"
 )
 
+func TestFailoverCostKeepsRatesOnIndividualAttempts(t *testing.T) {
+	first, last := "0.10", "0.25"
+	entry := Entry{Price: &Price{Mode: "per_request", PerRequest: &last}, Attempts: []Attempt{
+		{Billing: &AttemptBilling{CostUSD: &first, PerRequestPrice: &first}},
+		{Skipped: true},
+		{Billing: &AttemptBilling{CostUSD: &last, PerRequestPrice: &last}},
+	}}
+	service := &Service{}
+	service.Prepare(t.Context(), &entry)
+	if entry.Price != nil || entry.Cost != "0.35000000" || *entry.Attempts[0].Billing.PerRequestPrice != first || *entry.Attempts[2].Billing.PerRequestPrice != last {
+		t.Fatalf("unexpected aggregate: %+v", entry)
+	}
+	entry.Price = &Price{Mode: "per_request", PerRequest: &last}
+	entry.Attempts = entry.Attempts[1:]
+	service.Prepare(t.Context(), &entry)
+	if entry.Price == nil || entry.Cost != "0.25000000" {
+		t.Fatalf("skipped attempt cleared single rate: %+v", entry)
+	}
+}
+
 func TestAttemptBillingAndRequestUsage(t *testing.T) {
 	rates := priceRates{Input: "1", Output: "2"}
 	entry := Entry{UsageKnown: true, Usage: protocol.Usage{

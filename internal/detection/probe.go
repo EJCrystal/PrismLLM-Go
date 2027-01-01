@@ -13,6 +13,8 @@ type Probe struct {
 	TokenLimit int
 	Timeout    time.Duration
 	Isolated   bool
+	// Transport is set only by connectivity checks; other samples keep managed settings.
+	Transport string
 }
 
 // Body constructs the protocol request before channel overrides are applied.

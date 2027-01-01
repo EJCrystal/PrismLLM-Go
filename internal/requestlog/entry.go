@@ -26,10 +26,11 @@ type Entry struct {
 	FirstTokenMs, TotalMs, CreatedAt                                            int64
 	Body                                                                        []byte
 	BodySize                                                                    *int
-	Truncated                                                                   bool
+	Truncated, BodySizeLowerBound                                               bool
 	Attempts                                                                    []Attempt
 	Price                                                                       *Price
 	Cost                                                                        string
+	stored                                                                      *storedLog
 }
 
 // Clip removes invalid database text and truncates on a UTF-8 boundary by byte count.
@@ -52,7 +53,7 @@ func ScrubError(v string) string {
 	return logSecret.ReplaceAllString(Clip(v, 8192), "$1***")
 }
 
-// Prepare calculates the final charge and applies the body capture policy before journaling.
+// Prepare calculates the final charge and sanitizes diagnostics before journaling.
 func (s *Service) Prepare(ctx context.Context, l *Entry) {
 	if l.CreatedAt == 0 {
 		l.CreatedAt = time.Now().UnixMilli()
@@ -82,25 +83,30 @@ func (s *Service) Prepare(ctx context.Context, l *Entry) {
 	}
 	if cost, partial, observed := TotalAttemptCost(l.Attempts); observed {
 		l.Cost, l.PartialCost = cost, partial
+		if n > 1 {
+			// Each attempt retains its own rates. Their sum has no single unit price.
+			l.Price = nil
+		}
 	} else if l.Price != nil {
 		l.Cost = l.Price.Charge(*l)
 	}
-	if l.Body == nil {
+}
+
+// CaptureBody records the bytes read using the policy frozen before the read.
+// A read error or an oversized chunked body only establishes a lower bound.
+func (l *Entry) CaptureBody(raw []byte, exact bool, policy Retention) {
+	size := len(raw)
+	l.BodySize, l.BodySizeLowerBound = &size, !exact
+	if !policy.BodyEnabled {
 		return
 	}
-	size := len(l.Body)
-	l.BodySize = &size
-	// Fail closed on a settings read error. Never journal uncaptured bytes.
-	settings, err := s.RetentionPolicy(ctx)
-	if err != nil || !settings.BodyEnabled {
-		l.Body = nil
-		return
+	limit := policy.BodyLimit * 1024
+	l.Truncated = !exact || size > limit
+	prefix := raw[:min(size, limit)]
+	for len(prefix) > 0 && len(prefix) < size && !utf8.RuneStart(raw[len(prefix)]) {
+		prefix = prefix[:len(prefix)-1]
 	}
-	limit := settings.BodyLimit * 1024
-	l.Truncated = size > limit
-	if l.Truncated {
-		l.Body = []byte(Clip(string(l.Body), limit))
-	}
+	l.Body = []byte(strings.ToValidUTF8(string(prefix), "�"))
 }
 
 // Insert writes the request, captured body and attempts in the caller’s transaction.
@@ -110,7 +116,14 @@ func (l Entry) Insert(ctx context.Context, tx *sql.Tx) (int64, error) {
 	if l.Cost != "" {
 		rate.Currency = "USD"
 	}
-	if l.Price != nil && l.Cost != "" {
+	if l.stored != nil {
+		// A Kotlin outbox record already contains its final prices and token
+		// presence flags. Applying native defaults here would invent values.
+		if l.Price != nil {
+			rate = *l.Price
+		}
+		fields = u.Fields
+	} else if l.Price != nil && l.Cost != "" {
 		rate = *l.Price
 		switch rate.Mode {
 		case "per_request":
@@ -141,6 +154,10 @@ func (l Entry) Insert(ctx context.Context, tx *sql.Tx) (int64, error) {
 			n++
 		}
 	}
+	var stream, firstToken, attemptsCount any = l.Stream, store.Nullable(l.FirstTokenMs), n
+	if l.stored != nil {
+		stream, firstToken, attemptsCount = l.stored.Stream, l.stored.FirstTokenMs, l.stored.UpstreamAttempts
+	}
 	var id int64
 	err = tx.QueryRowContext(ctx, `insert into request_logs (
         request_id,trace_id,client_key_id,client_key_name,client_ip,client_user_agent,
@@ -150,22 +167,22 @@ func (l Entry) Insert(ctx context.Context, tx *sql.Tx) (int64, error) {
         reasoning_effort,usage_known,cost_amount,cost_currency,input_price_per_million,output_price_per_million,
         cached_input_price_per_million,cached_input_write_price_per_million,pricing_mode,per_request_price,price_tiers_json,
         error_code,failure_stage,error_message,upstream_error_code,upstream_error_body,created_at,
-        upstream_attempts,attempts_json,request_body_size_bytes,request_body_captured,request_body_truncated,reasoning_mode,partial_cost,health_indexed
+        upstream_attempts,attempts_json,request_body_size_bytes,request_body_captured,request_body_truncated,reasoning_mode,partial_cost,request_body_size_exact,health_indexed
     ) values (
         $1,$2,$3,$4,$5,$6, $7,$8,$9,$10,$11,$12, $13,$14,$15,$16,$17,$18,
         $19,$20,$21,$22,$23,$24, $25,$26,$27,$28,$29,$30, $31,$32,$33,$34,$35,
-        $36,$37,$38,$39,$40,$41, $42,$43,$44,$45,$46,$47,$48,true
+        $36,$37,$38,$39,$40,$41, $42,$43,$44,$45,$46,$47,$48,$49,true
     ) returning id`,
 		Clip(l.RequestID, 64), store.Nullable(Clip(l.TraceID, 32)), store.Nullable(l.ClientKeyID), store.Nullable(l.ClientKeyName), store.Nullable(Clip(l.ClientIP, 64)), store.Nullable(Clip(l.ClientUserAgent, 300)),
 		Clip(l.Alias, 100), store.Nullable(l.ChannelID), store.Nullable(l.ChannelName), store.Nullable(l.ChannelKeyID), store.Nullable(l.ChannelKeyName), store.Nullable(Clip(l.UpstreamModel, 200)),
-		l.Protocol, store.Nullable(l.UpstreamProtocol), l.Stream, l.StatusCode, store.Nullable(l.FirstTokenMs), l.TotalMs,
+		l.Protocol, store.Nullable(l.UpstreamProtocol), stream, l.StatusCode, firstToken, l.TotalMs,
 		tokenValue(fields, protocol.UsageInput, u.Input), tokenValue(fields, protocol.UsageOutput, u.Output),
 		tokenValue(fields, protocol.UsageCached, u.Cached), tokenValue(fields, protocol.UsageCacheWrite, u.CacheWrite),
 		tokenValue(fields, protocol.UsageReasoning, u.Reasoning), tokenValue(fields, protocol.UsageTotal, u.Total),
 		store.Nullable(Clip(l.ReasoningEffort, 40)), l.UsageKnown, store.Nullable(l.Cost), store.Nullable(rate.Currency), store.Nullable(rate.Input), store.Nullable(rate.Output),
 		rate.Cached, rate.Write, rate.Mode, rate.PerRequest, string(tiers),
 		store.Nullable(Clip(l.ErrorCode, 100)), store.Nullable(Clip(l.FailureStage, 20)), store.Nullable(l.ErrorMessage), store.Nullable(Clip(l.UpstreamErrorCode, 200)), store.Nullable(l.UpstreamErrorBody), l.CreatedAt,
-		n, string(attempts), l.BodySize, l.Body != nil, l.Truncated, store.Nullable(Clip(l.ReasoningMode, 24)), l.PartialCost).Scan(&id)
+		attemptsCount, string(attempts), l.BodySize, l.Body != nil, l.Truncated, store.Nullable(Clip(l.ReasoningMode, 24)), l.PartialCost, !l.BodySizeLowerBound).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
@@ -179,5 +196,5 @@ func (l Entry) Insert(ctx context.Context, tx *sql.Tx) (int64, error) {
 			return 0, err
 		}
 	}
-	return id, IndexAttempts(ctx, tx, id, l.CreatedAt, l.Stream, tokenValue(fields, protocol.UsageOutput, u.Output), l.Attempts)
+	return id, IndexAttempts(ctx, tx, id, l.CreatedAt, stream, tokenValue(fields, protocol.UsageOutput, u.Output), l.Attempts)
 }

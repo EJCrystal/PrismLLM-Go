@@ -38,6 +38,10 @@ func (s *Service) Auth(next http.Handler) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		write := r.Method != "GET" && r.Method != "HEAD"
 		if write {
+			if mux, ok := next.(*http.ServeMux); ok {
+				_, pattern := mux.Handler(r)
+				state.action = auditAction(pattern, r.URL.Path)
+			}
 			defer s.recordAudit(r, w)
 		}
 		if r.URL.Path == "/admin/api/login" && r.Method == "POST" {
@@ -72,6 +76,13 @@ func (s *Service) Auth(next http.Handler) http.Handler {
 				return
 			}
 		}
+		// Sample before querying. A concurrent mutation must not label old data with its new version.
+		if r.Method == http.MethodGet {
+			switch r.URL.Path {
+			case "/admin/api/channels", "/admin/api/model-prices", "/admin/api/model-default-prices":
+				w.Header().Set("X-Prism-Provider-Version", s.providerVersion(s.providers.Load()))
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -103,7 +114,8 @@ func (s *Service) login(w http.ResponseWriter, r *http.Request) {
 	token, csrf := rand.Text()+rand.Text(), rand.Text()+rand.Text()
 	const age = 43200
 	now := time.Now().UnixMilli()
-	_, err = s.db.ExecContext(r.Context(), "insert into admin_sessions(token_hash,username,csrf,expires_at,created_at) values($1,$2,$3,$4,$5)", credential.Hash(token), input.Username, csrf, now+age*1000, now)
+	_, err = s.db.ExecContext(r.Context(), `with expired as (delete from admin_sessions where expires_at <= $5)
+		insert into admin_sessions(token_hash,username,csrf,expires_at,created_at) values($1,$2,$3,$4,$5)`, credential.Hash(token), input.Username, csrf, now+age*1000, now)
 	if err != nil {
 		httpapi.DBError(w, err)
 		return

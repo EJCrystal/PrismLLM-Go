@@ -12,9 +12,11 @@ import {
   formatLiveTokens,
   liveAttemptTone,
   liveCandidateKey,
+  liveCandidateState,
   liveCandidateStatus,
   liveSourceKey,
   liveTraceActive,
+  liveTraceDiagnosis,
   liveTraceElapsed,
   liveTraceOutcome,
   liveTraceSpeed,
@@ -22,6 +24,7 @@ import {
   liveTraceTone,
   maskLiveName,
 } from '../utils/liveRouting'
+import { cancellationLabel } from '../utils/errorMessage'
 import { attemptFailoverLabel, skipReasonLabel } from '../utils/requestLogDisplay'
 import ErrorState from './ErrorState.vue'
 import Icon from './Icon.vue'
@@ -83,10 +86,10 @@ const error = ref('')
 const now = ref(Date.now())
 const realtimeEnabled = ref(true)
 const maskNames = ref(readMaskPreference())
+const emit = defineEmits<{ 'request-logs': [requestId: string] }>()
 const selectedTraceKey = ref('')
 const onlyIssues = ref(false)
 const modelFilter = ref('')
-const emit = defineEmits<{ 'request-logs': [requestId: string] }>()
 const traceListLimit = ref(TRACE_PAGE_SIZE)
 const expandedRoutes = ref(false)
 const expandedCandidateRoutes = ref<Set<string>>(new Set())
@@ -286,10 +289,7 @@ const stats = computed(() => {
     active: activeTraces.value.length,
     recent: recent.length,
     failovers: recent.reduce((total, trace) => total + trace.attempts.filter(attempt => attempt.failoverFromIndex != null || attempt.failoverReason).length, 0),
-    failures: recent.filter(trace => {
-      const outcome = liveTraceOutcome(trace)
-      return outcome === 'failed' || outcome === 'cancelled'
-    }).length,
+    failures: recent.filter(trace => liveTraceOutcome(trace) === 'failed').length,
   }
 })
 
@@ -411,9 +411,9 @@ function maskCredential(value: string | null | undefined): string {
 
 function attemptStateLabel(attempt: RoutingLiveTrace['attempts'][number], attemptIndex: number, trace: RoutingLiveTrace): string {
   if (attempt.state === 'active') return '回答中'
+  const cancellation = cancellationLabel(attempt.errorCode, attempt.statusCode, attempt.state)
+  if (cancellation) return cancellation
   if (attempt.state === 'success') return '成功'
-  if (attempt.errorCode === 'client_disconnect') return '客户端断开'
-  if (attempt.errorCode === 'client_cancelled') return '客户端取消'
   const hasFollowing = trace.attempts.slice(attemptIndex + 1).length > 0
   if (attempt.statusCode == null) return `${attempt.errorCode ?? '未收到上游响应'}${hasFollowing ? '，已切换' : '，终止'}`
   return hasFollowing ? '失败，已切换' : '失败，终止'
@@ -580,17 +580,18 @@ function markSnapshotTransitions(previous: RoutingLiveSnapshot | null, next: Rou
   if (!previous) return
   const previousStates = new Map<string, string>()
   for (const route of previous.routes) {
-    for (const candidate of route.candidates) previousStates.set(modelCandidateKey(route.modelId, candidate), candidate.state)
+    for (const candidate of route.candidates) previousStates.set(modelCandidateKey(route.modelId, candidate), liveCandidateState(candidate))
   }
   const nextStates = new Map<string, string>()
   for (const route of next.routes) {
     for (const candidate of route.candidates) {
       const key = modelCandidateKey(route.modelId, candidate)
-      nextStates.set(key, candidate.state)
+      const nextState = liveCandidateState(candidate)
+      nextStates.set(key, nextState)
       const previousState = previousStates.get(key)
-      if (candidate.state === 'failed' && previousState !== undefined && previousState !== 'failed') {
+      if (nextState === 'failed' && previousState !== undefined && previousState !== 'failed') {
         triggerCandidateHit(key)
-      } else if (candidate.state !== 'failed' && previousState === 'failed') {
+      } else if (nextState !== 'failed' && previousState === 'failed') {
         clearCandidateHit(key)
       }
     }
@@ -979,7 +980,7 @@ function refreshWires(): void {
     const tone = sourceTone(liveSourceKey(trace))
     const route = findElement('data-route-key', trace.modelId)
     for (const attempt of trace.attempts) {
-      if (attempt.state !== 'failed') continue
+      if (liveAttemptTone(attempt) !== 'danger') continue
       const key = `${trace.modelId}|${liveCandidateKey(attempt)}`
       if (failedTargets.has(key)) continue
       const element = route ? findCandidateInRoute(route, attempt) : null
@@ -1390,13 +1391,14 @@ onBeforeUnmount(() => {
                   <span v-if="traceSpeed(trace) != null">{{ formatLiveSpeed(traceSpeed(trace)) }}</span>
                   <span v-if="trace.bytesOut > 0">{{ formatLiveBytes(trace.bytesOut) }}</span>
                   <span v-if="trace.statusCode != null">HTTP {{ trace.statusCode }}</span>
-                  <span v-if="trace.errorCode" class="text-danger">{{ trace.errorCode }}</span>
+                  <span v-if="trace.errorCode" :class="traceTone(trace) === 'warning' ? 'text-warning' : 'text-danger'">{{ trace.errorCode }}</span>
                 </span>
               </span>
               <Icon name="chevron" :size="14" class="live-trace-chevron" />
             </button>
 
             <div v-if="selectedTraceKey === traceIdentity(trace)" class="live-trace-detail">
+              <p class="live-diagnosis">{{ liveTraceDiagnosis(trace) }}</p>
               <ol v-if="trace.attempts.length" class="live-attempt-list">
                 <li v-for="(attempt, attemptIndex) in trace.attempts" :key="attempt.index" class="live-attempt-row">
                   <span class="live-attempt-index">#{{ attempt.index }}</span>
@@ -1646,6 +1648,7 @@ onBeforeUnmount(() => {
 .live-trace-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .live-trace-chevron { flex: 0 0 auto; color: var(--muted); transition: transform .18s ease; }
 .live-trace.is-selected .live-trace-chevron { transform: rotate(180deg); }
+.live-diagnosis { margin: 0; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 .live-trace-detail { display: grid; gap: 10px; padding: 12px 13px; border-top: 1px solid var(--glass-line); background: var(--glass-field-strong); }
 .live-attempt-list { list-style: none; display: grid; gap: 6px; margin: 0; padding: 0; }
 .live-attempt-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; padding: 8px 10px; border: 1px solid var(--glass-line); border-radius: 8px; background: var(--glass-field); font-size: 11.5px; }
@@ -1654,6 +1657,7 @@ onBeforeUnmount(() => {
 .live-attempt-state { font-weight: 650; color: var(--muted); }
 .live-attempt-state.is-active { color: var(--brand); }
 .live-attempt-state.is-success { color: var(--success); }
+.live-attempt-state.is-warning { color: var(--warning); }
 .live-attempt-state.is-danger { color: var(--danger); }
 .live-attempt-failover { color: var(--warning); }
 .live-skip-list { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }

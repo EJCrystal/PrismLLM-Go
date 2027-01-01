@@ -44,6 +44,9 @@ type StreamObservation struct {
 	PrefixLimit int
 	// ResponsesEvent can reject a native Responses event before it is sent downstream.
 	ResponsesEvent func(map[string]any, ResponsesOutcome, []byte) error
+	// ProviderError returns true to abort a Messages or Gemini stream before
+	// committing a retryable error. Otherwise the client receives the error.
+	ProviderError func(event map[string]any, raw []byte) (abort bool)
 	// ChatError checks an error envelope before it is sent or converted. A
 	// deferred replay includes the bounded prefix, error event and usage tail.
 	ChatError  func(event map[string]any, raw []byte) (abort, replay bool)
@@ -81,9 +84,10 @@ func (c Converter) ObserveStream(ctx context.Context, from, to, model string, sr
 		lineLimit = min(lineLimit, observed.LineLimit)
 	}
 	watchChat := from == Chat && observed != nil && observed.ChatError != nil
-	gate := native && observed != nil && observed.PrefixLimit > 0 && (from == Responses || watchChat)
+	provider := from == Messages || from == Gemini
+	gate := native && observed != nil && observed.PrefixLimit > 0 && (from == Responses || watchChat || provider)
 	var prefix, rawFrame []byte
-	var emitInitialChatError bool
+	var emitInitialError bool
 	emitRaw := func(raw []byte) error {
 		if !gate {
 			return emit(raw)
@@ -116,14 +120,21 @@ func (c Converter) ObserveStream(ctx context.Context, from, to, model string, sr
 				}
 				return err
 			}
-			emitInitialChatError = !native
+			emitInitialError = !native
 			if native {
 				// Native clients receive the error and subsequent frames unchanged.
 				err = nil
 			}
 		}
+		if delta.providerError != nil && observed != nil && observed.ProviderError != nil {
+			if observed.ProviderError(delta.providerError, frame.data) {
+				return err
+			}
+			emitInitialError = true
+		}
 		if gate {
-			if !delta.firstToken && err == nil && (!watchChat || len(frame.data) == 0) {
+			terminal := provider && decoder.done || from == Gemini && decoder.finish != ""
+			if !delta.firstToken && !terminal && err == nil && (!watchChat || len(frame.data) == 0) {
 				if len(rawFrame) > observed.PrefixLimit-len(prefix) {
 					return ErrPrefixTooLarge
 				}
@@ -131,7 +142,7 @@ func (c Converter) ObserveStream(ctx context.Context, from, to, model string, sr
 				rawFrame = rawFrame[:0]
 				return nil
 			}
-			if err != nil && !decoder.outcome.Terminal {
+			if err != nil && !decoder.outcome.Terminal && !emitInitialError {
 				return err
 			}
 			gate = false
@@ -156,11 +167,16 @@ func (c Converter) ObserveStream(ctx context.Context, from, to, model string, sr
 		}
 		writer.usage = decoder.wireUsage
 		writer.usageKnown = decoder.usage.Fields != 0
+		// A Messages setup event carries metadata but no content. Delay the
+		// converted opening event until content or successful completion.
+		if from == Messages && delta.start && !delta.firstToken {
+			return nil
+		}
 		return writer.accept(delta)
 	}
 	fail := func(err error, nextLine []byte) (Usage, error) {
 		if !native {
-			err = writer.fail(err, emitInitialChatError)
+			err = writer.fail(err, emitInitialError)
 		}
 		var failure *StreamError
 		if from == Chat && observed != nil && observed.BeginChatTail != nil && errors.As(err, &failure) && failure.Code == "chat_failed" {

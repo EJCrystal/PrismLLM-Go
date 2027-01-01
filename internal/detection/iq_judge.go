@@ -9,28 +9,35 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/EJCrystal/PrismLLM-Go/internal/config"
+	"github.com/EJCrystal/PrismLLM-Go/internal/extension"
 	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
 )
 
 type iqJudge struct {
 	name, verdict, label, reason string
-	score                        *int
+	score                        *float64
 	details                      map[string]string
 	checkedAt                    int64
 }
 
-func (s *Service) judgePelican(ctx context.Context, id string, work iqEvaluation) iqJudge {
-	zero := 0
+func (s *Service) judgePelican(ctx context.Context, id, model string, work iqEvaluation) iqJudge {
+	zero := 0.0
+	plugin, installed := s.judges.Find(id)
 	judge := iqJudge{name: "本地结构 + 人工", verdict: "failed", label: "无法判定", reason: "模型未返回可识别的 HTML"}
-	if id == "manxue" {
+	if installed {
+		judge.name = plugin.DisplayName
+	} else if id == "manxue" {
 		judge.name = "满血AI HTML 分类"
 	}
 	switch {
 	case work.html == "":
+	case installed:
+		judge = s.judgePlugin(ctx, plugin, model, work)
 	case id == "manxue":
 		judge = s.judgeManxue(ctx, work.html)
 	case work.verdict == "failed":
@@ -46,6 +53,28 @@ func (s *Service) judgePelican(ctx context.Context, id string, work iqEvaluation
 	}
 	judge.checkedAt = time.Now().UnixMilli()
 	return judge
+}
+
+// judgePlugin sends only the generated work and local diagnostics to the judge.
+func (s *Service) judgePlugin(parent context.Context, plugin extension.Plugin, model string, work iqEvaluation) iqJudge {
+	ctx, cancel := context.WithTimeout(parent, config.Milliseconds("IQ_JUDGE_TIMEOUT_MS", 60000))
+	defer cancel()
+	req := fields{"benchmark": "pelican", "model": model, "html": work.html, "structure": fields{
+		"checks": work.checks, "htmlPresent": work.html != "", "svgPresent": iqSVG.MatchString(work.html),
+		"animationPresent": iqAnimation.MatchString(work.html), "selfContained": !iqExternal.MatchString(work.html),
+	}}
+	var reply struct {
+		Verdict, Label, Reason string
+		Score                  *float64
+		Details                map[string]string
+	}
+	err := s.judges.Call(ctx, plugin, req, &reply)
+	if err != nil || !slices.Contains([]string{"passed", "incorrect", "review", "failed"}, reply.Verdict) ||
+		reply.Score != nil && (*reply.Score < 0 || *reply.Score > 100) || strings.ContainsRune(reply.Label+reply.Reason, 0) {
+		return iqJudge{name: plugin.DisplayName, verdict: "failed", label: "无法判定", reason: "判分器调用失败或返回结果无效"}
+	}
+	return iqJudge{name: plugin.DisplayName, verdict: reply.Verdict, label: httpapi.Clip(cmp.Or(reply.Label, reply.Verdict), 120),
+		reason: httpapi.Clip(reply.Reason, 500), score: reply.Score, details: reply.Details}
 }
 
 type manxueAssessment struct{ Quality, Label, Reason, Source string }
@@ -67,7 +96,7 @@ func (s *Service) judgeManxue(parent context.Context, document string) iqJudge {
 	if assessment.Source != "" {
 		judge.details["source"] = httpapi.Clip(assessment.Source, 200)
 	}
-	score := 0
+	score := 0.0
 	switch assessment.Quality {
 	case "normal":
 		score = 100

@@ -163,12 +163,7 @@ func (j *auditJournal) ensureDirectory() error {
 		return nil
 	}
 	// Sync the directory entry before accepting an event into a new journal.
-	dir, err := os.Open(parent)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	err = dir.Sync()
+	err = durable.SyncDirectory(parent)
 	j.directorySynced = err == nil
 	return err
 }

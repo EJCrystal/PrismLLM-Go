@@ -68,6 +68,25 @@ func keyOutcomeEvent(id, key string, status int) outcomeEvent {
 	return event
 }
 
+func TestRecoverExpiredSkipsPendingAndLeasedKeys(t *testing.T) {
+	s := setupOutcomeJournal(t, 3)
+	now := time.Now()
+	execOutcomeSQL(t, s.db, "update channel_keys set state='AUTO_TEMPORARY',auto_disable_until=$1,probe_until=$2,state_version=1", now.UnixMilli()-1, now.UnixMilli()+1)
+	if err := s.journal.append(keyOutcomeEvent(store.NewID(), "other", 401)); err != nil {
+		t.Fatal(err)
+	}
+	if keys, err := s.RecoverExpired(t.Context(), now); err != nil || len(keys) != 0 {
+		t.Fatalf("recovery during probe lease = %+v, %v", keys, err)
+	}
+	keys, err := s.RecoverExpired(t.Context(), now.Add(time.Second))
+	if err != nil || len(keys) != 1 || keys[0].KeyID != "first" {
+		t.Fatalf("expired keys = %+v, %v", keys, err)
+	}
+	scalarOutcome(t, s.db, true, "select state='ACTIVE' and auto_disable_until is null and probe_until is null and state_version=2 from channel_keys where id='first'")
+	scalarOutcome(t, s.db, "AUTO_TEMPORARY", "select state from channel_keys where id='other'")
+	scalarOutcome(t, s.db, 1, "select count(*) from admin_audit_logs where action='channel_key.auto_recover' and details::jsonb->>'reason'='expired'")
+}
+
 func TestOutcomeReplayRestartsInOrder(t *testing.T) {
 	s := setupOutcomeJournal(t, 8)
 	first := keyOutcomeEvent(store.NewID(), "first", 401)

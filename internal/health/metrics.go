@@ -69,6 +69,7 @@ type Snapshot struct {
 type window struct {
 	from, to        int64
 	channel         string
+	compact         bool
 	tx              *sql.Tx
 	cooldownHistory func(channelID string, from, to int64) []routing.CooldownEvent
 }
@@ -76,6 +77,14 @@ type window struct {
 // Only the dimension expression is interpolated, from fixed internal expressions.
 // Successful stream samples alone have meaningful time-to-first-token values.
 func (p window) groups(ctx context.Context, dimension string) (map[string]Metrics, error) {
+	detail := `percentile_cont(0.5) within group(order by elapsed_ms) filter(where outcome = 'SUCCESS'),
+          percentile_cont(0.95) within group(order by elapsed_ms) filter(where outcome = 'SUCCESS'),
+          count(*) filter(where outcome = 'SUCCESS' and stream and output_tokens > 0 and (attempt_index = 1 or output_tokens_per_attempt) and elapsed_ms > first_token_ms),
+          percentile_cont(0.5) within group(order by output_tokens * 1000.0 / nullif(elapsed_ms-first_token_ms,0))
+              filter(where outcome = 'SUCCESS' and stream and output_tokens > 0 and (attempt_index = 1 or output_tokens_per_attempt) and elapsed_ms > first_token_ms)`
+	if p.compact {
+		detail = "null::float8, null::float8, 0, null::float8"
+	}
 	rows, err := p.tx.QueryContext(ctx, `select `+dimension+` as dimension,
           count(*) filter(where outcome <> 'EXCLUDED'),count(*) filter(where outcome = 'SUCCESS'),
           count(*) filter(where outcome = 'FAILURE'),count(*) filter(where outcome = 'EXCLUDED'),
@@ -86,11 +95,7 @@ func (p window) groups(ctx context.Context, dimension string) (map[string]Metric
           count(first_token_ms) filter(where outcome = 'SUCCESS' and stream),
           percentile_cont(0.5) within group(order by first_token_ms) filter(where outcome = 'SUCCESS' and stream),
           percentile_cont(0.95) within group(order by first_token_ms) filter(where outcome = 'SUCCESS' and stream),
-          percentile_cont(0.5) within group(order by elapsed_ms) filter(where outcome = 'SUCCESS'),
-          percentile_cont(0.95) within group(order by elapsed_ms) filter(where outcome = 'SUCCESS'),
-          count(*) filter(where outcome = 'SUCCESS' and stream and output_tokens > 0 and (attempt_index = 1 or output_tokens_per_attempt) and elapsed_ms > first_token_ms),
-          percentile_cont(0.5) within group(order by output_tokens * 1000.0 / nullif(elapsed_ms-first_token_ms,0))
-              filter(where outcome = 'SUCCESS' and stream and output_tokens > 0 and (attempt_index = 1 or output_tokens_per_attempt) and elapsed_ms > first_token_ms),
+          `+detail+`,
           max(created_at) filter(where outcome = 'SUCCESS'),max(created_at) filter(where outcome='FAILURE'),
           max(created_at) filter(where outcome <> 'EXCLUDED')
         from (

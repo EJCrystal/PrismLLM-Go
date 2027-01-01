@@ -82,7 +82,7 @@ func (s *Service) runIQ(ctx context.Context, job detectionJob) (testInsert, erro
 	result := evaluateIQ(req.Benchmark, check.Text, q.AnswerType, q.ExpectedAnswer, check.Failure)
 	var judge iqJudge
 	if req.Benchmark == "pelican" && check.Failure == "" {
-		judge = s.judgePelican(ctx, req.JudgeID, result)
+		judge = s.judgePelican(ctx, req.JudgeID, target.Model, result)
 		if result.verdict != "failed" {
 			result.verdict = judge.verdict
 			if result.verdict == "failed" {

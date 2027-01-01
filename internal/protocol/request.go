@@ -34,7 +34,7 @@ func (c Converter) Request(from, to, model string, body []byte) ([]byte, error) 
 		if err := translateSettings(from, to, in, out); err != nil {
 			return nil, err
 		}
-		if err := c.translateTurns(from, to, in, out); err != nil {
+		if err := c.translateTurns(from, to, model, in, out); err != nil {
 			return nil, err
 		}
 	}
@@ -58,7 +58,7 @@ func (c Converter) Request(from, to, model string, body []byte) ([]byte, error) 
 var requestFields = map[string][]string{
 	Chat:      strings.Fields("model messages stream temperature top_p max_tokens max_completion_tokens stop user reasoning_effort response_format tools tool_choice parallel_tool_calls stream_options prompt_cache_key client_metadata"),
 	Responses: strings.Fields("model input instructions stream temperature top_p max_output_tokens user reasoning text tools tool_choice parallel_tool_calls metadata store include truncation prompt_cache_key client_metadata"),
-	Messages:  strings.Fields("model messages system stream temperature top_p max_tokens stop_sequences metadata tools tool_choice thinking prompt_cache_key client_metadata"),
+	Messages:  strings.Fields("model messages system stream temperature top_p max_tokens stop_sequences metadata tools tool_choice thinking prompt_cache_key client_metadata context_management output_config"),
 	Gemini:    strings.Fields("contents systemInstruction stream generationConfig tools toolConfig safetySettings cachedContent prompt_cache_key client_metadata"),
 }
 var geminiFields = strings.Fields("maxOutputTokens temperature topP topK stopSequences seed frequencyPenalty presencePenalty responseLogprobs logprobs responseMimeType responseJsonSchema thinkingConfig candidateCount responseModalities")
@@ -78,9 +78,6 @@ func validateRequest(from string, in object) error {
 	case Responses:
 		if in["store"] != nil && in["store"] != false {
 			return unsupported("store")
-		}
-		if in["include"] != nil && (list(in["include"]) == nil || len(list(in["include"])) != 0) {
-			return unsupported("include")
 		}
 		if in["truncation"] != nil && in["truncation"] != "disabled" {
 			return unsupported("truncation")
@@ -110,7 +107,7 @@ func validateRequest(from string, in object) error {
 
 var budgets = map[string]int64{"none": 0, "minimal": 1024, "low": 1024, "medium": 4096, "high": 8192, "xhigh": 16384, "max": 16384}
 
-func budgetEffort(budget int64) string {
+func geminiBudgetEffort(budget int64) string {
 	switch {
 	case budget < 0:
 		return "medium"
@@ -122,8 +119,6 @@ func budgetEffort(budget int64) string {
 		return "medium"
 	case budget <= 8192:
 		return "high"
-	case budget <= 16384:
-		return "xhigh"
 	default:
 		return "max"
 	}
@@ -136,22 +131,15 @@ func effortOf(from string, in object) string {
 		return str(obj(in["reasoning"])["effort"])
 	case Messages:
 		thinking := obj(in["thinking"])
-		if thinking["type"] == "disabled" {
-			return "none"
-		}
-		if effort := str(thinking["effort"]); effort != "" {
-			return effort
-		}
-		if thinking["budget_tokens"] != nil {
-			return budgetEffort(num(thinking["budget_tokens"]))
-		}
+		return first(strings.TrimSpace(str(obj(in["output_config"])["effort"])),
+			strings.TrimSpace(str(thinking["effort"])), thinkingBudgetEffort(thinking))
 	case Gemini:
 		config := obj(obj(in["generationConfig"])["thinkingConfig"])
 		if level := str(config["thinkingLevel"]); level != "" {
 			return strings.ToLower(level)
 		}
 		if config["thinkingBudget"] != nil {
-			return budgetEffort(num(config["thinkingBudget"]))
+			return geminiBudgetEffort(num(config["thinkingBudget"]))
 		}
 		if config["includeThoughts"] == true {
 			return "medium"

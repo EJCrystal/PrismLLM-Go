@@ -1,4 +1,4 @@
-import type { HealthMetrics, HealthState, HealthWindow, HealthRecentAttempt, HealthFailureKind, UsageGroup } from '../types/api'
+import type { ChannelHealthSummary, HealthFailureKind, HealthMetrics, HealthState, HealthWindow, HealthRecentAttempt, UsageGroup } from '../types/api'
 import { usageCacheHitRate, usageGroupLabel } from './usageReport'
 import { formatTime, formatDuration, formatTokensCompact } from './format'
 
@@ -123,15 +123,42 @@ export function healthBucketState(metrics: HealthMetrics, warningRate = 0.05, cr
   return rate >= criticalRate ? 'CRITICAL' : rate >= warningRate ? 'WARNING' : 'HEALTHY'
 }
 
-const failureLabels: Record<HealthFailureKind, string> = {
+export const FAILURE_LABELS: Record<HealthFailureKind, string> = {
   limited: '限流', auth: '鉴权失败', timeout: '超时', server: '上游故障', incomplete: '生成未完成', other: '其他失败',
 }
+export const failureKinds = Object.keys(FAILURE_LABELS) as HealthFailureKind[]
 
-export function failureSummary(metrics: HealthMetrics): string {
-  const counts = metrics.failureKinds ?? {}
-  return (Object.keys(failureLabels) as HealthFailureKind[])
-    .filter(kind => counts[kind])
+export function failureSummary(metrics?: HealthMetrics, limit = 2): string {
+  const counts = metrics?.failureKinds
+  if (!counts) return ''
+  return failureKinds.filter(kind => counts[kind])
     .sort((a, b) => (counts[b] ?? 0) - (counts[a] ?? 0))
-    .slice(0, 2)
-    .map(kind => failureLabels[kind] + ' ' + counts[kind] + ' 次').join(' · ')
+    .slice(0, limit).map(kind => FAILURE_LABELS[kind] + ' ' + counts[kind] + ' 次').join(' · ')
+}
+
+export function sampleLabel(state: HealthState, count: number, minimum = 20): string {
+  if (state === 'DISABLED' || state === 'NO_CREDENTIALS' || state === 'UNKNOWN') return HEALTH_LABELS[state]
+  if (count < 5) return '样本不足'
+  return (count < minimum ? '小样本 · ' : '') + HEALTH_LABELS[state]
+}
+
+export function recentFailureStreak(row?: ChannelHealthSummary): number {
+  const attempts = row?.recentAttempts ?? []
+  const since = row?.recent?.from ?? 0
+  let count = 0
+  for (let index = attempts.length - 1; index >= 0; index--) {
+    if (attempts[index].createdAt < since || attempts[index].outcome !== 'FAILURE') break
+    count++
+  }
+  return count
+}
+
+export function healthPriority(row?: ChannelHealthSummary): number {
+  if (!row || row.state === 'DISABLED') return 6
+  const current = row.recent ?? row
+  if (current.state === 'NO_CREDENTIALS') return 0
+  if (recentFailureStreak(row) >= 3 || (row.coolingCandidates ?? 0) > 0) return 1
+  if (current.metrics.attempts >= 5 && current.state === 'CRITICAL') return 2
+  if (current.metrics.attempts >= 5 && current.state === 'WARNING') return 3
+  return current.state === 'UNKNOWN' ? 5 : 4
 }

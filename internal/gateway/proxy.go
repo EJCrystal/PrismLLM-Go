@@ -2,7 +2,8 @@ package gateway
 
 import (
 	"context"
-	"encoding/json"
+
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -16,12 +17,12 @@ import (
 
 	"github.com/EJCrystal/PrismLLM-Go/internal/client"
 	"github.com/EJCrystal/PrismLLM-Go/internal/config"
-	"github.com/EJCrystal/PrismLLM-Go/internal/credential"
 	"github.com/EJCrystal/PrismLLM-Go/internal/httpapi"
 	"github.com/EJCrystal/PrismLLM-Go/internal/protocol"
 	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
 	"github.com/EJCrystal/PrismLLM-Go/internal/routing"
 	"github.com/EJCrystal/PrismLLM-Go/internal/store"
+	"github.com/EJCrystal/PrismLLM-Go/internal/upstream"
 	"github.com/EJCrystal/PrismLLM-Go/internal/usage"
 )
 
@@ -38,6 +39,7 @@ type proxyTurn struct {
 	committedStatus                int
 	priorChannel, retryReason      string
 	bytesOut                       int64
+	body                           []byte
 	clientLease                    usage.Lease
 	upstreamCharges                []usage.Charge
 }
@@ -211,9 +213,6 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 func (t *proxyTurn) serve(frame []byte) *proxyFailure {
 	s, l := t.server, &t.log
 	s.requests.Add(1)
-	ctx, cancel := context.WithTimeout(t.r.Context(), config.Milliseconds("TOTAL_TIMEOUT_MS", 600000))
-	defer cancel()
-	t.r = t.r.WithContext(ctx)
 	f := t.execute(frame)
 	if f != nil {
 		s.failures.Add(1)
@@ -244,7 +243,7 @@ func (t *proxyTurn) serve(frame []byte) *proxyFailure {
 		s.telemetry.Tokens(l.Alias, "total", l.Usage.Total)
 	}
 	t.trace.End(t.bytesOut)
-	_, err := s.usage.Finish(ctx, *l, t.clientLease, t.upstreamCharges)
+	_, err := s.usage.Finish(t.r.Context(), *l, t.clientLease, t.upstreamCharges)
 	if err != nil {
 		log.Printf("request %s settlement: %v", l.RequestID, err)
 	}
@@ -263,15 +262,42 @@ func (t *proxyTurn) execute(frame []byte) *proxyFailure {
 	if f != nil {
 		return f
 	}
-	if t.ws == nil {
-		raw, err := io.ReadAll(io.LimitReader(t.r.Body, int64(bodyLimit())+1))
-		if err != nil {
-			return failure(400, "invalid_json", "读取请求失败")
-		}
-		frame = raw
+	release, reason, after := s.routing.AdmitClient(client.ID, client.Limits)
+	if release == nil {
+		s.telemetry.QuotaRejected(reason)
+		return &proxyFailure{status: 429, code: reason, message: "调用方请求过于频繁", retryAfter: time.Duration(after) * time.Second}
 	}
-	if len(frame) > bodyLimit() {
+	var err error
+	t.clientLease, err = s.usage.Reserve(ctx, client.ID, false)
+	refund := err != nil || t.clientLease.Blocked
+	defer release(refund)
+	if errors.Is(err, usage.ErrSettlementPending) {
+		return failure(503, "quota_settlement_pending", "用量结算正在恢复，请稍后重试")
+	}
+	if err != nil {
+		return storageFailure(err)
+	}
+	if lease := t.clientLease; lease.Blocked {
+		s.telemetry.QuotaRejected(lease.Reason)
+		return &proxyFailure{status: 429, code: lease.Reason, message: "调用方今日额度已用尽", retryAfter: max(time.Second, time.Until(lease.ResetAt))}
+	}
+	limit := bodyLimit()
+	if t.ws == nil && t.r.ContentLength > int64(limit) {
 		return failure(413, "request_too_large", "请求体超过大小限制")
+	}
+	policy, policyErr := s.logs.RetentionPolicy(ctx)
+	if policyErr != nil {
+		policy.BodyEnabled = false
+	}
+	if t.ws == nil {
+		frame, err = io.ReadAll(io.LimitReader(t.r.Body, int64(limit)+1))
+	}
+	l.CaptureBody(frame, err == nil && len(frame) <= limit, policy)
+	if len(frame) > limit {
+		return failure(413, "request_too_large", "请求体超过大小限制")
+	}
+	if err != nil {
+		return failure(400, "invalid_json", "读取请求失败")
 	}
 	data, err := httpapi.DecodeObject(frame)
 	if err != nil || !utf8.Valid(frame) {
@@ -284,25 +310,21 @@ func (t *proxyTurn) execute(frame []byte) *proxyFailure {
 		s.telemetry.BeginStream()
 		defer s.telemetry.EndStream()
 	}
-	l.Body = frame
+	t.body = frame
+	timeout := s.totalTimeout
+	if l.ReasoningMode == "persistent" {
+		timeout = s.persistentTimeout
+	}
+	// Authentication, reading and all attempts share a single budget for this turn.
+	ctx, cancel := context.WithDeadline(ctx, time.UnixMilli(l.CreatedAt).Add(timeout))
+	defer cancel()
+	if ctx.Err() != nil {
+		return t.interruption(ctx)
+	}
 	l.FailureStage = "routing"
 	pool, f := t.candidates(ctx)
 	if f != nil {
 		return f
-	}
-	release, reason, after := s.routing.Admit(client.ID, "", l.Alias, client.Limits)
-	if release == nil {
-		s.telemetry.QuotaRejected(reason)
-		return &proxyFailure{status: 429, code: reason, message: "调用方请求过于频繁", retryAfter: time.Duration(after) * time.Second}
-	}
-	defer release()
-	t.clientLease, err = s.usage.Reserve(ctx, client.ID, false)
-	if err != nil {
-		return storageFailure(err)
-	}
-	if lease := t.clientLease; lease.Blocked {
-		s.telemetry.QuotaRejected(lease.Reason)
-		return &proxyFailure{status: 429, code: lease.Reason, message: "调用方今日额度已用尽", retryAfter: max(time.Second, time.Until(lease.ResetAt))}
 	}
 	return t.route(ctx, pool)
 }
@@ -334,26 +356,11 @@ func (t *proxyTurn) readOptions(data fields) *proxyFailure {
 	if strings.TrimSpace(l.Alias) == "" {
 		return failure(400, "invalid_model", "model 必须是非空字符串")
 	}
-	mode, effort, valid := protocol.RequestReasoning(data, l.Protocol)
+	mode, effort, valid := protocol.RequestReasoningWithHeader(data, l.Protocol, t.r.Header.Get("X-Codex-Turn-Metadata"), t.ws == nil || t.ws.upstream == nil)
 	l.ReasoningMode, l.ReasoningEffort = mode, effort
 	if !valid {
 		return failure(400, "invalid_reasoning_effort", "推理档位无效")
 	}
-	t.session = envHeader(t.r, "Session-Id", "Session_id", "X-Session-Id", "Thread-Id")
-	if t.session == "" {
-		meta, _ := data["metadata"].(fields)
-		t.session, _ = meta["session_id"].(string)
-	}
-	key := t.r.Header.Get("X-Prompt-Cache-Key")
-	if key == "" {
-		key, _ = data["prompt_cache_key"].(string)
-	}
-	if key == "" {
-		key = t.session
-	}
-	if key != "" && config.Bool("ROUTING_AFFINITY_ENABLED", true) {
-		raw, _ := json.Marshal([]string{l.ClientKeyID, l.Alias, l.Protocol, key})
-		t.affinity = credential.Hash(string(raw))
-	}
+	t.session, t.affinity = upstream.Conversation(t.r.Header, data, l.ClientKeyID)
 	return nil
 }

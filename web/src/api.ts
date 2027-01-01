@@ -1,4 +1,5 @@
 import { ApiError } from './types/api'
+import { cancellationLabel } from './utils/errorMessage'
 import type {
   RequestLogPageOptions,
   RequestLogFilterOptions,
@@ -52,10 +53,10 @@ import type {
   ModelSuggestionsResponse,
   ModelRouteAccessOptionsResponse,
   ModelRouteDetail,
+  ModelRouteCredentialPolicyRequest,
   ModelRouteListOptions,
   ModelRoutePage,
   ModelRoutePinRequest,
-  ModelRouteCredentialPolicyRequest,
   RoutingLiveSnapshot,
   ModelTestSettings,
   UpstreamModelSyncSettings,
@@ -75,6 +76,7 @@ import type {
   RetentionPolicy,
   UpdateRetentionPolicy,
   RuntimeOccupancy,
+  RuntimeStatus,
   UpstreamRequestOverrides,
   UpstreamRequestSettings,
   UsageReport,
@@ -89,7 +91,10 @@ function readCookie(name: string): string | null {
   return item ? decodeURIComponent(item.slice(prefix.length)) : null
 }
 
-type RequestOptions = Omit<RequestInit, 'body'> & { body?: BodyInit | null }
+type RequestOptions = Omit<RequestInit, 'body'> & {
+  body?: BodyInit | null
+  onProviderVersion?: (version: string | null) => void
+}
 
 function waitForRetry(delayMs: number, signal?: AbortSignal | null): Promise<void> {
   signal?.throwIfAborted()
@@ -125,6 +130,7 @@ async function request<T>(path: string, options: RequestOptions = {}, maxRetries
 }
 
 async function requestOnce<T>(path: string, options: RequestOptions): Promise<T> {
+  const { onProviderVersion, ...fetchOptions } = options
   const method = (options.method || 'GET').toUpperCase()
   const headers = new Headers(options.headers || {})
   if (options.body != null && !headers.has('Content-Type')) {
@@ -139,7 +145,7 @@ async function requestOnce<T>(path: string, options: RequestOptions): Promise<T>
   let text: string
   try {
     response = await fetch(`${API_BASE}${path}`, {
-      ...options,
+      ...fetchOptions,
       method,
       headers,
       credentials: 'include',
@@ -168,7 +174,7 @@ async function requestOnce<T>(path: string, options: RequestOptions): Promise<T>
     }
     const body = data as ApiErrorBody | null
     throw new ApiError(
-      body?.error?.message || `请求失败（${response.status}）`,
+      body?.error?.message || cancellationLabel(body?.error?.code, response.status) || `请求失败（${response.status}）`,
       response.status,
       body?.error?.code,
     )
@@ -178,6 +184,7 @@ async function requestOnce<T>(path: string, options: RequestOptions): Promise<T>
     throw new ApiError('网关返回了无效的 JSON 响应', response.status, 'invalid_response')
   }
 
+  onProviderVersion?.(response.headers.get('X-Prism-Provider-Version'))
   return data as T
 }
 
@@ -215,10 +222,16 @@ export const api = {
     request<ModelRouteDetail>('/model-routes/credential-policy', { method: 'PUT', body: JSON.stringify(payload) }),
   getRoutingLive: (options: RequestOptions = {}) => request<RoutingLiveSnapshot>('/routing/live', options),
 
+  listChannels: (options: RequestOptions = {}) => requestList<Channel>('/channels', options),
   getReadiness: (options: RequestOptions = {}) => request<{ status: 'READY' | 'SHUTTING_DOWN' | 'DATABASE_UNAVAILABLE' | 'STORAGE_UNAVAILABLE' }>('/readiness', options),
-  listChannels: () => requestList<Channel>('/channels'),
+  getRuntimeStatus: (options: RequestOptions = {}) => request<RuntimeStatus>('/runtime-status', options),
   getOccupancy: (options: RequestOptions = {}) => request<RuntimeOccupancy>('/occupancy', options),
-  getChannelHealth: (window: HealthWindow = '24h', options: RequestOptions = {}) => request<ChannelHealthReport>('/channel-health?' + new URLSearchParams({ window }), options, 2),
+  getChannelHealth: (window: HealthWindow = '24h', options: RequestOptions = {}, mode?: 'compact' | 'refresh') => {
+    const query = new URLSearchParams({ window })
+    if (mode) query.set('compact', 'true')
+    if (mode === 'refresh') query.set('refresh', 'true')
+    return request<ChannelHealthReport>('/channel-health?' + query, options, 2)
+  },
   getChannelHealthDetail: (id: string, window: HealthWindow = '24h', options: RequestOptions = {}) => request<ChannelHealthDetail>(`/channels/${encodeURIComponent(id)}/health?` + new URLSearchParams({ window }), options, 2),
   clearChannelCooldown: (id: string, payload: { scope: 'channel' | 'key' | 'candidate'; keyId?: string; upstreamModel?: string }, options: RequestOptions = {}) =>
     request<null>(`/channels/${encodeURIComponent(id)}/cooldown/clear`, { ...options, method: 'POST', body: JSON.stringify(payload) }),
@@ -380,7 +393,7 @@ export const api = {
     return requestList<AdminAuditLog>('/audit-logs?' + params)
   },
 
-  listModelPrices: () => requestList<ModelPrice>('/model-prices'),
+  listModelPrices: (options: RequestOptions = {}) => requestList<ModelPrice>('/model-prices', options),
   getModelPrices: () => requestList<ModelPrice>('/model-prices'),
   getModelPriceReference: (model: string) =>
     request<ModelPriceReference>(`/model-prices/reference?model=${encodeURIComponent(model)}`),
@@ -390,7 +403,7 @@ export const api = {
     request<ModelPrice>(`/model-prices/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) }),
   deleteModelPrice: (id: string) =>
     request<null>(`/model-prices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  listModelDefaultPrices: () => requestList<ModelDefaultPrice>('/model-default-prices'),
+  listModelDefaultPrices: (options: RequestOptions = {}) => requestList<ModelDefaultPrice>('/model-default-prices', options),
   createModelDefaultPrice: (payload: ModelDefaultPriceRequest) =>
     request<ModelDefaultPrice>('/model-default-prices', { method: 'POST', body: JSON.stringify(payload) }),
   updateModelDefaultPrice: (id: string, payload: ModelDefaultPriceRequest) =>

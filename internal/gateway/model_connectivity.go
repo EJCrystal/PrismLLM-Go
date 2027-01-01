@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -42,16 +41,11 @@ func (s *Server) probeProtocols(w http.ResponseWriter, r *http.Request) {
 		if channel.WriteError(w, err) {
 			return
 		}
-		for _, item := range models {
-			if slices.Contains(k.Models, item.ID) {
-				model = item.ID
-				break
-			}
-		}
-		if model == "" {
-			httpapi.Fail(w, 502, "no_upstream_models", "上游没有返回可用的已授权模型")
+		if len(models) == 0 {
+			httpapi.Fail(w, 502, "no_upstream_models", "上游没有返回模型，无法探测协议")
 			return
 		}
+		model = models[0].ID
 	}
 	var results []fields
 	for _, p := range []string{protocol.Chat, protocol.Responses, protocol.Messages, protocol.Gemini} {
@@ -78,10 +72,13 @@ func (s *Server) checkModel(parent context.Context, probe detection.Probe) (resu
 	defer cancel()
 	defer func() {
 		result.Latency = time.Since(start).Milliseconds()
-		if ctx.Err() == context.DeadlineExceeded {
+		if ctx.Err() == context.DeadlineExceeded && !(probe.Transport != "" && probe.Channel.RequestPassthrough) {
 			result.Failure = "测试超时"
 		}
 	}()
+	if probe.Transport != "" && probe.Channel.RequestPassthrough {
+		return s.checkNativeModel(ctx, probe)
+	}
 	c, k, p := probe.Channel, probe.Key, probe.Protocol
 	c.RequestPassthrough = false
 	result.Failure = "无法连接上游"
