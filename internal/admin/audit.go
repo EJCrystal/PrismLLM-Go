@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"strconv"
@@ -33,7 +34,9 @@ func Audit(r *http.Request, action, targetType, targetID string, details any) {
 	if state == nil {
 		return
 	}
-	state.action = action
+	if state.action == "admin.write" {
+		state.action = action
+	}
 	if details == nil && targetID != "" {
 		details = map[string]string{targetType + "Id": targetID}
 	}
@@ -74,11 +77,14 @@ func AuditCommitted(r *http.Request) {
 
 func (s *Service) recordAudit(r *http.Request, w *auditWriter) {
 	a := w.state
+	if a.action == "channel.probe_protocols" || a.action == "admin.write" && a.actor == "" {
+		return
+	}
 	if a.skipAudit && a.status < 400 {
 		return
 	}
 	if a.status < 400 {
-		if a.actor != "" {
+		if a.status < 300 && a.actor != "" && a.action != "admin.login" && a.action != "admin.logout" {
 			s.ProvidersChanged()
 		}
 		if a.auditCommitted {
@@ -118,13 +124,47 @@ func (s *Service) auditEntry(r *http.Request, w http.ResponseWriter, state *requ
 	}
 }
 
+// ReplayLegacy applies a decrypted Kotlin DurableWritePayload. The outer ID is
+// the receipt key, while the nested audit owns the timestamp and request ID.
+func (s *Service) ReplayLegacy(ctx context.Context, payload json.RawMessage) error {
+	var event struct {
+		Kind, ID string
+		Audit    *struct {
+			Actor, Action, Method, Path    string
+			StatusCode                     int
+			RequestID, SourceIP, ErrorCode string
+			CreatedAt                      int64
+			Details                        json.RawMessage
+		}
+	}
+	if err := json.Unmarshal(payload, &event); err != nil {
+		return err
+	}
+	a := event.Audit
+	if event.Kind != "audit" || event.ID == "" || a == nil || a.CreatedAt <= 0 ||
+		a.Action == "" || a.Method == "" || a.Path == "" || a.RequestID == "" || a.StatusCode < 100 || a.StatusCode > 599 {
+		return errors.New("invalid Kotlin audit event")
+	}
+	if string(a.Details) == "null" {
+		a.Details = nil
+	} else if len(a.Details) > 0 && a.Details[0] != '{' {
+		return errors.New("invalid Kotlin audit details")
+	}
+	entry := auditEntry{
+		ID: event.ID, Actor: a.Actor, Action: a.Action, Method: a.Method, Path: a.Path,
+		Status: a.StatusCode, RequestID: a.RequestID, SourceIP: a.SourceIP,
+		ErrorCode: a.ErrorCode, CreatedAt: a.CreatedAt, Details: a.Details,
+	}
+	return entry.insert(ctx, s.db)
+}
+
 func (e auditEntry) insert(ctx context.Context, db auditExecer) error {
 	result := "success"
 	if e.Status >= 400 {
 		result = "failure"
 	}
 	query := `insert into admin_audit_logs(actor,action,method,path,status_code,result,request_id,source_ip,error_code,created_at,details)
-        select nullif($1,''),$2,$3,$4,$5,$6,$7,$8,nullif($9,''),$10,$11`
+        select nullif($1,''),$2,$3,$4,$5,$6,$7,nullif($8,''),nullif($9,''),$10,$11`
 	args := []any{e.Actor, e.Action, e.Method, e.Path, e.Status, result, e.RequestID, e.SourceIP, e.ErrorCode, e.CreatedAt, store.Nullable(string(e.Details))}
 	if e.ID != "" {
 		// Both writes share the statement transaction so an ambiguous commit can be retried safely.

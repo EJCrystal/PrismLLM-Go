@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"reflect"
 	"slices"
@@ -18,8 +19,9 @@ import (
 )
 
 type socketMessage struct {
-	kind int
-	data []byte
+	tooLarge bool
+	kind     int
+	data     []byte
 }
 type responsesSocket struct {
 	client, upstream *websocket.Conn
@@ -38,11 +40,17 @@ func socketReader(ctx context.Context, conn *websocket.Conn) <-chan socketMessag
 		defer close(ch)
 		for {
 			kind, data, err := conn.ReadMessage()
+			if errors.Is(err, websocket.ErrReadLimit) {
+				select {
+				case ch <- socketMessage{tooLarge: true}:
+				case <-ctx.Done():
+				}
+			}
 			if err != nil {
 				return
 			}
 			select {
-			case ch <- socketMessage{kind, data}:
+			case ch <- socketMessage{kind: kind, data: data}:
 			case <-ctx.Done():
 				return
 			}
@@ -150,6 +158,10 @@ func (s *Server) responsesSocket(w http.ResponseWriter, r *http.Request) {
 			closeSocket(conn, websocket.CloseNormalClosure)
 			return
 		case msg, ok := <-ws.events:
+			if msg.tooLarge {
+				ws.reject(oversizedUpstreamEvent())
+				return
+			}
 			if !ok {
 				ws.reject(failure(502, "upstream_websocket_closed", "上游 WebSocket 已断开"))
 				return
@@ -238,6 +250,10 @@ func (ws *responsesSocket) dial(ctx context.Context, req *http.Request, c routin
 	ws.events = socketReader(ws.ctx, conn)
 	return nil
 }
+func oversizedUpstreamEvent() *proxyFailure {
+	return failure(502, "upstream_event_too_large", "上游 WebSocket 事件超过大小限制")
+}
+
 func (t *proxyTurn) exchange(ctx context.Context, req *http.Request, c routing.Candidate, a *requestlog.Attempt, terminal *streamTerminal) *proxyFailure {
 	ws := t.ws
 	if ws.upstream == nil {
@@ -249,7 +265,7 @@ func (t *proxyTurn) exchange(ctx context.Context, req *http.Request, c routing.C
 	ws.upstream.SetWriteDeadline(deadline)
 	ws.client.SetWriteDeadline(deadline)
 	closed := failure(502, "upstream_websocket_closed", "上游 WebSocket 已断开")
-	if err := ws.upstream.WriteMessage(websocket.TextMessage, t.log.Body); err != nil {
+	if err := ws.upstream.WriteMessage(websocket.TextMessage, t.body); err != nil {
 		return closed
 	}
 	t.committed = true
@@ -281,6 +297,9 @@ func (t *proxyTurn) exchange(ctx context.Context, req *http.Request, c routing.C
 				return closed
 			}
 		case msg, ok := <-ws.events:
+			if msg.tooLarge {
+				return oversizedUpstreamEvent()
+			}
 			if !ok {
 				return closed
 			}

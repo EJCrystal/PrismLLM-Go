@@ -68,8 +68,13 @@ func (s *Service) modelTarget(ctx context.Context, channelID, keyID, model, p st
 	protocols := targetProtocols(c, m)
 	if p == "" && len(protocols) > 0 {
 		p = protocols[0]
-		if m.Protocols == nil && slices.Contains(protocols, protocol.Chat) {
-			p = protocol.Chat
+		if m.Protocols == nil {
+			for _, preferred := range []string{protocol.Responses, protocol.Chat, protocol.Messages} {
+				if slices.Contains(protocols, preferred) {
+					p = preferred
+					break
+				}
+			}
 		}
 	}
 	if !slices.Contains(protocols, p) {
@@ -79,7 +84,7 @@ func (s *Service) modelTarget(ctx context.Context, channelID, keyID, model, p st
 }
 
 func (s *Service) testModel(w http.ResponseWriter, r *http.Request) {
-	var input struct{ Model, Protocol, KeyID, Prompt string }
+	var input struct{ Model, Protocol, KeyID, Prompt, Transport string }
 	if !httpapi.Decode(w, r, &input) {
 		return
 	}
@@ -89,6 +94,15 @@ func (s *Service) testModel(w http.ResponseWriter, r *http.Request) {
 	}
 	target, err := s.modelTarget(r.Context(), r.PathValue("id"), input.KeyID, strings.TrimSpace(input.Model), input.Protocol)
 	if channel.WriteError(w, err) {
+		return
+	}
+	transport := input.Transport
+	if transport == "" {
+		transport = "http"
+	}
+	if transport != "http" && (transport != "websocket" && transport != "websocket_session" ||
+		!target.Channel.RequestPassthrough || !target.Channel.ResponsesWebSocket || target.Protocol != protocol.Responses) {
+		httpapi.Fail(w, 400, "invalid_test_transport", "请先启用渠道的原生 Responses WebSocket 透传")
 		return
 	}
 	prompt := strings.TrimSpace(input.Prompt)
@@ -102,7 +116,7 @@ func (s *Service) testModel(w http.ResponseWriter, r *http.Request) {
 		httpapi.Fail(w, 400, "invalid_model_test_prompt", "测试提示词不能超过 4000 个字符")
 		return
 	}
-	result := s.checkModel(r.Context(), Probe{Target: target, Prompt: prompt, TokenLimit: 128, Timeout: 45 * time.Second})
+	result := s.checkModel(r.Context(), Probe{Target: target, Prompt: prompt, TokenLimit: 128, Timeout: 45 * time.Second, Transport: transport})
 	var usage fields
 	if u := result.Usage; u != (protocol.Usage{}) {
 		usage = fields{"inputTokens": u.Input, "outputTokens": u.Output, "cachedTokens": u.Cached, "reasoningTokens": u.Reasoning, "totalTokens": u.Total}

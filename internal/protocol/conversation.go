@@ -13,7 +13,7 @@ type conversation struct {
 	pending  map[string][]string
 }
 
-func (c Converter) translateTurns(from, to string, in, out object) error {
+func (c Converter) translateTurns(from, to, model string, in, out object) error {
 	conv := conversation{from: from, to: to, calls: make(map[string]string), pending: make(map[string][]string)}
 	messages := in["messages"]
 	system := in["system"]
@@ -77,8 +77,46 @@ func (c Converter) translateTurns(from, to string, in, out object) error {
 			return fmt.Errorf("%s[%d]: %w", key, i, err)
 		}
 	}
+	if to == Gemini {
+		conv.prepareGeminiHistory(model, out)
+	}
 	conv.emit(out)
 	return nil
+}
+
+// prepareGeminiHistory applies signatures after merging parallel calls. Claude
+// endpoints require genuine signatures, even when served over the Gemini API.
+func (conv *conversation) prepareGeminiHistory(model string, out object) {
+	const placeholder = "skip_thought_signature_validator"
+	claude := strings.HasPrefix(strings.ToLower(model), "claude")
+	for _, t := range conv.turns {
+		firstCall := true
+		for i := range t.parts {
+			p := &t.parts[i]
+			if claude && p.signature == placeholder {
+				p.signature = ""
+			}
+			switch p.kind {
+			case "call":
+				if !claude && firstCall && p.signature == "" {
+					p.signature = placeholder
+				}
+				firstCall = false
+			case "thinking":
+				if claude && p.signature == "" {
+					p.kind = "text"
+					if strings.TrimSpace(p.text) == "" {
+						p.text = ""
+					}
+					cfg := obj(out["generationConfig"])
+					delete(cfg, "thinkingConfig")
+					if len(cfg) == 0 {
+						delete(out, "generationConfig")
+					}
+				}
+			}
+		}
+	}
 }
 
 func (conv *conversation) parseTurn(m object) (turn, error) {
@@ -108,6 +146,7 @@ func (conv *conversation) parseTurn(m object) (turn, error) {
 			switch str(block["type"]) {
 			case "tool_use":
 				p = readCall(Messages, block)
+				p.signature = str(block["signature"])
 			case "tool_result":
 				p, err = readResult(str(block["tool_use_id"]), block["content"])
 			case "thinking":

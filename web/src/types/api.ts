@@ -117,7 +117,7 @@ export interface RoutingLiveCandidate {
   protocols: string[]
   position: number
   order: number
-  state: 'idle' | 'active' | 'success' | 'failed' | 'skipped' | string
+  state: 'idle' | 'active' | 'success' | 'failed' | 'cancelled' | 'skipped' | string
   activeRequests: number
   attempts: number
   lastStatusCode: number | null
@@ -148,7 +148,7 @@ export interface RoutingLiveAttempt {
   credentialName: string
   upstreamModel: string
   upstreamProtocol: string | null
-  state: 'active' | 'success' | 'failed' | string
+  state: 'active' | 'success' | 'failed' | 'cancelled' | string
   statusCode: number | null
   errorCode: string | null
   failoverFromIndex: number | null
@@ -221,6 +221,7 @@ export interface RoutingLiveSnapshot {
 }
 
 export interface RoutingLiveScore {
+  affinityPromoted?: boolean
   preferredRank?: number | null
   routeWeight?: number | null
   quality?: number | null
@@ -700,6 +701,24 @@ export interface ChannelOccupancy {
 export interface ClientKeyOccupancy {
   clientKeyId: string
   concurrentRequests: number
+}
+
+/** 单个网关进程的采样结果。时间用毫秒，容量用字节。 */
+export interface RuntimeStatus {
+  sampledAt: number
+  uptimeMs: number
+  heapUsedBytes: number
+  heapMaxBytes?: number | null
+  gcTimeMs?: number | null
+  activeConnections: number
+  maxConnections: number
+  waitingConnections: number | null
+  activeStreams: number
+  pendingWrites: number
+  unpersistedWrites: number
+  oldestPendingMs: number
+  storageReady: boolean
+  diskFreeBytes?: number | null
 }
 
 export interface RuntimeOccupancy {
@@ -1220,6 +1239,7 @@ export interface NotificationTestResponse {
 }
 
 export interface ChannelModelTestRequest {
+  transport?: 'http' | 'websocket' | 'websocket_session'
   model: string
   protocol: string
   keyId?: string | null

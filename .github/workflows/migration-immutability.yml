@@ -1,0 +1,39 @@
+name: Migration immutability guard
+
+on:
+  pull_request:
+    # edited：PR 切换目标分支但不推新提交时也按新 base 重新检查
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  migration-guard:
+    name: Check migration immutability
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out merge commit with history
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Reject modified or deleted migrations
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          script=.github/scripts/check_migration_immutability.py
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # 只执行基准分支的脚本。首次引入检查脚本的 PR 必须保证迁移目录完全一致。
+            if ! git show "$BASE_SHA:$script" > "$RUNNER_TEMP/guard.py"; then
+              git diff --exit-code "$BASE_SHA" HEAD -- internal/store/migration
+              exit 0
+            fi
+            script="$RUNNER_TEMP/guard.py"
+          fi
+          python3 -I "$script" --base "$BASE_SHA" --head HEAD

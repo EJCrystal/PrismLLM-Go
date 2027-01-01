@@ -35,6 +35,9 @@ interface TestRow {
 
 const targets = ref<ModelTestTarget[]>([])
 const selectedModel = ref('')
+const testWebSocket = ref(false)
+const fullSession = ref(false)
+watch([testWebSocket, selectedModel, () => props.channel.id], () => { fullSession.value = false })
 const selectedKeyId = ref('')
 const selectedProtocol = ref<ProtocolId | ''>('')
 const prompt = ref('')
@@ -100,15 +103,17 @@ async function execute(row: TestRow) {
   row.result = null
   row.error = ''
   try {
-    row.result = await api.testChannelModel(
-      props.channel.id,
-      buildModelTestRequest({
+    const useSocket = testWebSocket.value && props.channel.requestPassthrough && props.channel.responsesWebSocket
+      && !batch.value && row.protocol === 'responses'
+    row.result = await api.testChannelModel(props.channel.id, {
+      ...buildModelTestRequest({
         model: row.model,
         protocol: row.protocol,
         prompt: prompt.value,
         keyId: row.keyId,
       }),
-    )
+      ...(useSocket ? { transport: fullSession.value ? 'websocket_session' as const : 'websocket' as const } : {}),
+    })
   } catch (cause) {
     row.error = errorMessage(cause)
   } finally {
@@ -265,6 +270,13 @@ onMounted(load)
             </label>
           </div>
           <div class="test-form-section">
+            <p v-if="channel.requestPassthrough" class="test-form-note">按透传模式生成测试请求，跳过请求覆盖。Responses 默认检测 SSE 完成事件。</p>
+            <label v-if="channel.requestPassthrough && channel.responsesWebSocket && selectedProtocol === 'responses' && !batch">
+              <input type="checkbox" v-model="testWebSocket" :disabled="running" /> 检测 WebSocket 握手和单轮生成
+            </label>
+            <label v-if="testWebSocket && channel.requestPassthrough && channel.responsesWebSocket && selectedProtocol === 'responses' && !batch">
+              <input type="checkbox" v-model="fullSession" :disabled="running" /> 完整会话检测（共 4 轮，含空闲续接、工具往返和取消，会增加上游费用，展示首轮用量）
+            </label>
             <h3 class="test-form-section-title">请求内容</h3>
             <label class="field">
               <span>测试提示词</span>

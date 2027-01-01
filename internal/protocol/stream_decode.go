@@ -9,12 +9,13 @@ import (
 )
 
 type streamDelta struct {
-	start      bool
-	boundary   bool
-	firstToken bool
-	parts      []part
-	responses  object
-	chatError  object
+	start         bool
+	boundary      bool
+	firstToken    bool
+	parts         []part
+	responses     object
+	chatError     object
+	providerError object
 }
 
 type streamDecoder struct {
@@ -72,6 +73,9 @@ func (d *streamDecoder) decodeEvent(data []byte, event string) (streamDelta, err
 	}
 	if err := upstreamError(in); err != nil {
 		code := d.from + "_failed"
+		if d.from == Messages || d.from == Gemini {
+			delta.providerError = in
+		}
 		if d.from == Chat {
 			code = "chat_failed"
 			if in["error"] != nil {

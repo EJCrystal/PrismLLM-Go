@@ -36,6 +36,20 @@ func (rt *Router) MinuteRequests(id string) int {
 // Admit reserves one in-flight request and returns a release function on success.
 // Caller RPM resets at UTC minute boundaries. Each upstream has a continuously refilled bucket.
 func (rt *Router) Admit(id, channelID, model string, limit channel.Limits) (func(), string, int) {
+	release, reason, after := rt.admit(id, channelID, model, limit)
+	if release == nil {
+		return nil, reason, after
+	}
+	return func() { release(false) }, "", 0
+}
+
+// AdmitClient reserves concurrency and RPM before the request body is read.
+// Release with refund=true only when daily admission fails in the same minute.
+func (rt *Router) AdmitClient(id string, limit channel.Limits) (release func(refund bool), reason string, after int) {
+	return rt.admit(id, "", "", limit)
+}
+
+func (rt *Router) admit(id, channelID, model string, limit channel.Limits) (func(bool), string, int) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	now := time.Now()
@@ -73,9 +87,13 @@ func (rt *Router) Admit(id, channelID, model string, limit channel.Limits) (func
 	st.requests++
 	st.models[model]++
 	rt.changes.Add(1)
-	return func() {
+	minute := st.minute
+	return func(refund bool) {
 		rt.mu.Lock()
 		defer rt.mu.Unlock()
+		if refund && st.minute == minute {
+			st.requests--
+		}
 		st.active--
 		st.models[model]--
 		if st.models[model] == 0 {

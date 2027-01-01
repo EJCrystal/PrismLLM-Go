@@ -6,7 +6,9 @@ import {
   formatLiveRelative,
   formatLiveSpeed,
   formatLiveTokens,
+  liveAttemptTone,
   liveCandidateStatus,
+  liveTraceDiagnosis,
   liveTraceOutcome,
   liveTraceSpeed,
   liveTraceStatusLabel,
@@ -14,6 +16,24 @@ import {
 } from '../src/utils/liveRouting'
 
 describe('实时路由展示工具', () => {
+  it('诊断仅解释记录的跳过、尝试和冷却兜底，隐藏凭据名称', () => {
+    const first = { channelId: 'a', credentialId: '1', upstreamModel: 'x', credentialName: 'private-name' }
+    const fallback = { ...first, channelId: 'b' }
+    const trace = {
+      state: 'succeeded', finishedAt: 2, skipped: [{ reason: 'key_rate_limit_concurrency' }],
+      candidates: [{ ...first, upstreamModel: 'y' }, first], fallbackCandidates: [fallback],
+      attempts: [{ ...first, state: 'failed' }, { ...fallback, failoverFromIndex: 1, state: 'success' }],
+    }
+    assert.equal(liveTraceDiagnosis(trace), '首试常规候选第 2 位，跳过 1 次（密钥并发已满），故障切换 1 次，使用冷却兜底，重试成功。')
+    const single = liveTraceDiagnosis({ ...trace, attempts: [first], skipped: [] })
+    assert.equal(single, '首试常规候选第 2 位，成功。')
+    assert.equal(liveTraceDiagnosis({ ...trace, attempts: [fallback], candidates: [fallback], skipped: [] }), '使用冷却兜底，成功。')
+    assert.equal(liveTraceDiagnosis({ ...trace, attempts: [first], candidates: undefined, skipped: [] }), '成功。')
+    const empty = { ...trace, candidates: [], fallbackCandidates: undefined, attempts: [], skipped: [] }
+    assert.equal(liveTraceDiagnosis({ ...empty, state: 'failed' }), '未发起上游调用，失败。')
+    assert.equal(liveTraceDiagnosis({ ...empty, state: 'routing', finishedAt: null }), '正在路由。')
+  })
+
   it('格式化耗时、字节、token 与速度', () => {
     assert.equal(formatLiveDuration(0), '0 ms')
     assert.equal(formatLiveDuration(850), '850 ms')
@@ -63,6 +83,9 @@ describe('实时路由展示工具', () => {
     const failed = liveCandidateStatus({ state: 'failed', activeRequests: 0, cooldownUntil: null, cooldownReason: null, skipReason: null, lastStatusCode: 502, lastErrorCode: 'upstream_error' }, now)
     assert.equal(failed.label, '最近失败')
     assert.match(failed.detail, /HTTP 502.*upstream_error/)
+    const cancelled = liveCandidateStatus({ state: 'failed', lastStatusCode: 200, lastErrorCode: 'responses_cancelled' }, now)
+    assert.deepEqual(cancelled, { label: '已取消', tone: 'warning', detail: '客户端取消' })
+    assert.equal(liveAttemptTone({ state: 'cancelled', statusCode: 200 }), 'warning')
     assert.equal(liveCandidateStatus({ state: 'idle', activeRequests: 0, cooldownUntil: null, cooldownReason: null, skipReason: null, lastStatusCode: null, lastErrorCode: null }, now).label, '空闲')
     assert.deepEqual(liveCandidateStatus({ state: 'unrouted', activeRequests: 0, cooldownUntil: null, cooldownReason: null, skipReason: null, lastStatusCode: null, lastErrorCode: null }, now), {
       label: '未纳入路由', tone: 'muted', detail: '支持此模型，未参与当前路由',

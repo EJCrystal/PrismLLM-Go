@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math/big"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -59,18 +60,27 @@ func iqBenchmarks(w http.ResponseWriter, r *http.Request) {
 			"maxTimeoutMs": 600000, "effectiveTimeoutMs": iqTimeout("candy", nil).Milliseconds()},
 	})
 }
-func defaultJudge() string {
-	if config.String("IQ_DEFAULT_JUDGE", "local") == "manxue" && config.Bool("MANXUE_ENABLED", true) {
-		return "manxue"
+func (s *Service) hasJudge(id string) bool {
+	_, installed := s.judges.Find(id)
+	return installed || id == "local" || id == "manxue" && config.Bool("MANXUE_ENABLED", true)
+}
+
+func (s *Service) defaultJudge() string {
+	if id := config.String("IQ_DEFAULT_JUDGE", "local"); s.hasJudge(id) {
+		return id
 	}
 	return "local"
 }
-func iqJudges(w http.ResponseWriter, r *http.Request) {
+
+func (s *Service) iqJudges(w http.ResponseWriter, r *http.Request) {
 	judges := []fields{{"id": "local", "label": "本地结构 + 人工", "description": "本地结构检查后由管理员评分。", "builtIn": true, "apiVersion": 1}}
 	if config.Bool("MANXUE_ENABLED", true) {
 		judges = append(judges, fields{"id": "manxue", "label": "满血AI HTML 分类", "description": "把生成的 HTML 发送到 manxue.ai 分类。", "builtIn": true, "apiVersion": 1})
 	}
-	httpapi.JSON(w, 200, fields{"judges": judges, "failures": []fields{}, "defaultJudgeId": defaultJudge()})
+	for _, p := range s.judges.Plugins {
+		judges = append(judges, fields{"id": p.ID, "label": p.DisplayName, "description": p.Description, "builtIn": false, "apiVersion": p.APIVersion})
+	}
+	httpapi.JSON(w, 200, fields{"judges": judges, "failures": s.judges.Failures, "defaultJudgeId": s.defaultJudge()})
 }
 
 type iqQuestion struct {
@@ -223,8 +233,8 @@ func (s *Service) prepareIQ(ctx context.Context, job *detectionJob) error {
 	switch req.Benchmark {
 	case "pelican":
 		req.Prompt = cmp.Or(req.Prompt, pelicanPrompt)
-		req.JudgeID = cmp.Or(req.JudgeID, defaultJudge())
-		if req.JudgeID != "local" && (req.JudgeID != "manxue" || !config.Bool("MANXUE_ENABLED", true)) {
+		req.JudgeID = cmp.Or(req.JudgeID, s.defaultJudge())
+		if !s.hasJudge(req.JudgeID) {
 			return channel.Issue{Status: 400, Code: "iq_judge_not_found", Message: "判分器不存在"}
 		}
 	case "candy":
@@ -279,7 +289,8 @@ func evaluateCandy(text, kind, expected string) iqEvaluation {
 		text = rest
 	}
 	result := iqEvaluation{verdict: "failed"}
-	if kind == "" {
+	legacy := kind == ""
+	if legacy {
 		kind, expected = "number", "21"
 	}
 	if kind == "number" {
@@ -293,6 +304,16 @@ func evaluateCandy(text, kind, expected string) iqEvaluation {
 	}
 	if number, ok := payload["answer"].(json.Number); ok && kind == "number" {
 		result.actual = iqAnswer(kind, number.String())
+	}
+	if legacy && result.actual != "" {
+		// Preserve exact decimal semantics: rounding through float64 could turn a
+		// fractional or out-of-range response into a valid built-in answer.
+		number, ok := new(big.Rat).SetString(result.actual)
+		if !ok || !number.IsInt() {
+			result.actual = ""
+		} else if _, err := strconv.ParseInt(number.Num().String(), 10, 32); err != nil {
+			result.actual = ""
+		}
 	}
 	if result.actual != "" {
 		result.verdict = "incorrect"

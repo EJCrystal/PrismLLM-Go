@@ -31,7 +31,7 @@ func (rt *Router) liveRouting(w http.ResponseWriter, r *http.Request, routes map
 		if !route.Mapped {
 			continue
 		}
-		rt.Schedule(route.Pool, "", false, "", cooling, false)
+		rt.Schedule(route.Pool, "", false, "", cooling)
 		list := []fields{}
 		active := 0
 		var latest int64
@@ -41,25 +41,18 @@ func (rt *Router) liveRouting(w http.ResponseWriter, r *http.Request, routes map
 			view["state"] = "idle"
 			view["attempts"] = 0
 			view["activeRequests"] = 0
-			var last int64
-			for _, stream := range []bool{false, true} {
-				v := rt.samples[sampleKey(c.ID(), stream)]
-				if v == nil {
-					continue
-				}
-				view["attempts"] = view["attempts"].(int) + v.count
-				if at := v.last["finishedAt"].(int64); at > last {
-					last = at
-					view["lastUsedAt"] = at
-					view["state"] = v.last["state"]
-					view["lastStatusCode"] = v.last["statusCode"]
-					view["lastErrorCode"] = v.last["errorCode"]
-					view["lastElapsedMs"] = v.last["elapsedMs"]
-					view["lastFirstTokenMs"] = v.last["firstTokenMs"]
-					view["tokensPerSecond"] = v.last["tokensPerSecond"]
-				}
+			if v := rt.samples[c.ID()]; v != nil && v.last != nil {
+				view["attempts"] = v.count
+				at := v.last["finishedAt"].(int64)
+				latest = max(latest, at)
+				view["lastUsedAt"] = at
+				view["state"] = v.last["state"]
+				view["lastStatusCode"] = v.last["statusCode"]
+				view["lastErrorCode"] = v.last["errorCode"]
+				view["lastElapsedMs"] = v.last["elapsedMs"]
+				view["lastFirstTokenMs"] = v.last["firstTokenMs"]
+				view["tokensPerSecond"] = v.last["tokensPerSecond"]
 			}
-			latest = max(latest, last)
 			if reason := c.Selectable(); reason != "" {
 				view["state"] = "skipped"
 				view["skipReason"] = reason

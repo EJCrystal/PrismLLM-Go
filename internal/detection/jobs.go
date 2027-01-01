@@ -61,7 +61,7 @@ func (s *Service) Resume(ctx context.Context) {
 		}
 		req := job.request
 		job.target, err = s.modelTarget(ctx, req.ChannelID, req.KeyID, req.Model, req.Protocol)
-		if err != nil || req.JudgeID == "manxue" && !config.Bool("MANXUE_ENABLED", true) {
+		if err != nil || req.JudgeID != "" && !s.hasJudge(req.JudgeID) {
 			s.failTestJob(ctx, job)
 			continue
 		}
@@ -121,8 +121,11 @@ func (s *Service) finishTestJob(ctx context.Context, job detectionJob, insert te
 	if _, err = tx.ExecContext(ctx, "DELETE FROM "+runs+" WHERE id IN (SELECT id FROM "+runs+" ORDER BY id DESC OFFSET $1)", limit); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM "+job.kind+"_test_jobs WHERE status!='running' AND completed_at<$1", time.Now().Add(-24*time.Hour).UnixMilli()); err != nil {
-		return err
+	// Fingerprint IDs remain idempotency keys even after their runs leave the history.
+	if job.kind == "iq" {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM iq_test_jobs WHERE status!='running' AND completed_at<$1", time.Now().Add(-24*time.Hour).UnixMilli()); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

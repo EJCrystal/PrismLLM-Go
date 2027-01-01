@@ -133,18 +133,7 @@ func overrideVariables(session string, in http.Header, body fields) *strings.Rep
 	if session == "" {
 		session = "prismllm-" + store.NewID()
 	}
-	thread := strings.TrimSpace(in.Get("Thread-Id"))
-	info := in.Get("X-Codex-Turn-Metadata")
-	if info == "" {
-		metadata, _ := body["client_metadata"].(fields)
-		info, _ = metadata["x-codex-turn-metadata"].(string)
-	}
-	var turn struct {
-		Thread string `json:"thread_id"`
-	}
-	if len(info) <= 8192 && json.Unmarshal([]byte(info), &turn) == nil && len(turn.Thread) <= 128 && strings.TrimSpace(turn.Thread) != "" {
-		thread = strings.TrimSpace(turn.Thread)
-	}
+	thread := threadID(in, body)
 	if thread == "" {
 		thread = session
 	}

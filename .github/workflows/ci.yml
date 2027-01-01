@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.26.x'
       - run: go vet ./...
@@ -50,7 +50,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: npm
@@ -67,6 +67,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Test fingerprint updater and merge guard
+        run: |
+          python3 .github/scripts/test_fingerprint_bank_update.py
+          python3 .github/scripts/test_wait_and_merge_pr.py
+          python3 .github/scripts/test_check_migration_immutability.py
       - run: docker compose -f monitoring/docker-compose.yml config --quiet
       - name: Validate Prometheus configuration and alert rules
         run: |
@@ -81,4 +86,4 @@ jobs:
       - name: Validate workflow
         run: |
           docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo \
-            rhysd/actionlint:1.7.7 .github/workflows/ci.yml
+            rhysd/actionlint:1.7.7 .github/workflows/*.yml

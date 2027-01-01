@@ -4,7 +4,10 @@ package health
 import (
 	"context"
 	"database/sql"
+	"maps"
 	"net/http"
+	"reflect"
+	"sync"
 	"time"
 
 	"github.com/EJCrystal/PrismLLM-Go/internal/channel"
@@ -18,7 +21,18 @@ type Service struct {
 	db              *sql.DB
 	logs            *requestlog.Service
 	routing         *routing.Router
+	overviewMu      sync.Mutex
+	overview        compactOverview
 	admissionBlocks func(context.Context, map[string]channel.Limits, time.Time) (map[string]string, error)
+}
+
+// compactOverview caches historical aggregates only. Cooldowns are merged
+// into a fresh copy for each response, including cache hits.
+type compactOverview struct {
+	channels      []channelInfo
+	retentionDays int
+	to            int64
+	report        fields
 }
 
 type reportRange struct {
@@ -96,6 +110,13 @@ func (s *Service) handleReport(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	channelID := r.PathValue("id")
+	if channelID == "" && windowName == "24h" && query.Get("compact") == "true" {
+		result, err := s.compactReport(ctx, retention.Days, query.Get("refresh") == "true")
+		if !httpapi.ChannelReadError(w, err) {
+			httpapi.JSON(w, http.StatusOK, result)
+		}
+		return
+	}
 	var channels []channelInfo
 	var blocks map[string]string
 	if channelID != "" {
@@ -143,4 +164,44 @@ func (s *Service) handleReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpapi.JSON(w, 200, result)
+}
+
+func (s *Service) compactReport(ctx context.Context, retentionDays int, refresh bool) (fields, error) {
+	// Serialize refreshes before acquiring a connection so queued callers do
+	// not exhaust the DB pool while waiting for a concurrent refresh.
+	s.overviewMu.Lock()
+	defer s.overviewMu.Unlock()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	now := time.Now().UnixMilli()
+	channels, err := healthChannels(ctx, tx, "", now)
+	if err != nil {
+		return nil, err
+	}
+	cached := &s.overview
+	age := now - cached.to
+	if refresh || age < 0 || age >= 5000 || cached.retentionDays != retentionDays || !reflect.DeepEqual(cached.channels, channels) {
+		p := window{from: now - dayMillis, to: now, tx: tx, compact: true}
+		report, err := p.report(ctx, "24h", retentionDays, channels, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		*cached = compactOverview{channels: channels, retentionDays: retentionDays, to: now, report: report}
+	}
+	var active map[string]routing.Cooldown
+	if s.routing != nil {
+		active = s.routing.Cooldowns()
+	}
+	result := maps.Clone(cached.report)
+	summaries := make([]fields, len(channels))
+	now = time.Now().UnixMilli()
+	for i, summary := range cached.report["channels"].([]fields) {
+		summaries[i] = maps.Clone(summary)
+		channels[i].availability(summaries[i], active, nil, now, false)
+	}
+	result["channels"] = summaries
+	return result, nil
 }

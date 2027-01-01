@@ -28,7 +28,7 @@ func (s *Service) Register(m *http.ServeMux) {
 	iq := func(path string, fn http.HandlerFunc) { m.HandleFunc(path, s.enabledTest(false, fn)) }
 	iq("GET /admin/api/iq-tests/targets", s.modelTargets)
 	iq("GET /admin/api/iq-tests/benchmarks", iqBenchmarks)
-	iq("GET /admin/api/iq-tests/judges", iqJudges)
+	iq("GET /admin/api/iq-tests/judges", s.iqJudges)
 	iq("GET /admin/api/iq-tests/questions", s.iqQuestions)
 	iq("POST /admin/api/iq-tests/questions", s.iqQuestions)
 	iq("PUT /admin/api/iq-tests/questions/{id}", s.iqQuestions)
@@ -225,7 +225,8 @@ func (s *Service) startTestJob(w http.ResponseWriter, r *http.Request) {
 
 const testRecordColumns = `'id',id,'channelId',channel_id,'channelName',channel_name,'channelKeyId',channel_key_id,'channelKeyName',channel_key_name,
     'model',model,'protocol',protocol,'success',success,'statusCode',status_code,'latencyMs',latency_ms,'createdAt',created_at,'errorMessage',error_message,
-    'usage',CASE WHEN total_tokens IS NOT NULL THEN json_build_object('inputTokens',input_tokens,'outputTokens',output_tokens,'cachedTokens',cached_tokens,
+    'usage',CASE WHEN coalesce(total_tokens,input_tokens,output_tokens,cached_tokens,reasoning_tokens) IS NOT NULL
+    THEN json_build_object('inputTokens',input_tokens,'outputTokens',output_tokens,'cachedTokens',cached_tokens,
     'reasoningTokens',reasoning_tokens,'totalTokens',total_tokens) END`
 
 func (s *Service) testRecords(w http.ResponseWriter, r *http.Request) {

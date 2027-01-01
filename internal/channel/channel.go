@@ -79,6 +79,18 @@ func (k Key) Routable(now int64) bool {
 	return Routable(k.State, k.AutoDisableUntil, k.ProbeUntil, now)
 }
 
+// RecoveryAt returns the earliest time a temporary key can be probed, or zero
+// when the key has no scheduled recovery.
+func (k Key) RecoveryAt() int64 {
+	if k.State != "AUTO_TEMPORARY" || k.AutoDisableUntil == nil {
+		return 0
+	}
+	if k.ProbeUntil != nil {
+		return max(*k.AutoDisableUntil, *k.ProbeUntil)
+	}
+	return *k.AutoDisableUntil
+}
+
 // Routable checks whether a key can serve traffic or take a recovery probe.
 func Routable(state string, autoDisableUntil, probeUntil *int64, now int64) bool {
 	return state == "ACTIVE" || state == "AUTO_TEMPORARY" && autoDisableUntil != nil &&

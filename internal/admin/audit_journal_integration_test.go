@@ -21,6 +21,34 @@ import (
 const rejectAudit = "alter table admin_audit_logs add constraint blocked_audit check (false) not valid"
 const allowAudit = "alter table admin_audit_logs drop constraint blocked_audit"
 
+func TestLegacyAuditReplayUsesKotlinReceiptAndTimestamp(t *testing.T) {
+	db := testdb.Open(t)
+	s := New(t.Context(), db, nil, nil)
+	payload := []byte(`{
+		"kind":"audit", "id":"aa369fa5-f954-444f-8aee-a38319a6946e", "createdAt":555, "requestId":"",
+		"audit":{"actor":null,"action":"client_key.rotate","method":"POST","path":"/admin/api/client-keys/id/rotate",
+		"statusCode":403,"requestId":"legacy-audit","sourceIp":null,"errorCode":"csrf_invalid",
+		"details":{"enabled":false},"createdAt":444}
+	}`)
+	execAuditSQL(t, db, rejectAudit)
+	if err := s.ReplayLegacy(t.Context(), payload); err == nil {
+		t.Fatal("replay acknowledged a failed audit write")
+	}
+	assertAuditCount(t, db, 0, "select count(*) from durable_admin_audit_receipts")
+	execAuditSQL(t, db, allowAudit)
+	for range 2 {
+		if err := s.ReplayLegacy(t.Context(), payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertAuditCount(t, db, 1, `select count(*) from durable_admin_audit_receipts
+		where event_id='aa369fa5-f954-444f-8aee-a38319a6946e' and created_at=444`)
+	assertAuditCount(t, db, 1, `select count(*) from admin_audit_logs where actor is null and source_ip is null
+		and action='client_key.rotate' and method='POST' and path='/admin/api/client-keys/id/rotate'
+		and status_code=403 and result='failure' and request_id='legacy-audit' and error_code='csrf_invalid'
+		and created_at=444 and details::jsonb='{"enabled":false}'::jsonb`)
+}
+
 func TestAuditJournalReplaysAfterRestart(t *testing.T) {
 	db := testdb.Open(t)
 	newService := setupAuditJournal(t, db)

@@ -29,11 +29,15 @@ type quotaRequest struct {
 	ClearCredential bool
 }
 
-func quotaProviders(w http.ResponseWriter, r *http.Request) {
-	httpapi.JSON(w, 200, []fields{
+func (s *Server) quotaProviders(w http.ResponseWriter, r *http.Request) {
+	providers := []fields{
 		{"id": "new-api", "displayName": "New API", "apiVersion": 1},
 		{"id": "sub2api", "displayName": "Sub2API", "apiVersion": 1},
-	})
+	}
+	for _, p := range s.quotaPlugins.Plugins {
+		providers = append(providers, fields{"id": p.ID, "displayName": p.DisplayName, "apiVersion": p.APIVersion})
+	}
+	httpapi.JSON(w, 200, providers)
 }
 
 var quotaProviderID = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
@@ -172,7 +176,8 @@ func (s *Server) queryChannelQuota(w http.ResponseWriter, r *http.Request) {
 			return copy, nil
 		}
 		out := quotaSnapshot(c, keyID)
-		remote := c.Quota.ProviderID == "new-api" || c.Quota.ProviderID == "sub2api"
+		_, installed := s.quotaPlugins.Find(c.Quota.ProviderID)
+		remote := installed || c.Quota.ProviderID == "new-api" || c.Quota.ProviderID == "sub2api"
 		if remote {
 			if cache.active >= 4 {
 				cache.Unlock()
@@ -252,6 +257,7 @@ func quotaSnapshot(c channel.Channel, keyID string) fields {
 
 func (s *Server) queryQuotaProvider(ctx context.Context, c channel.Channel, keys []channel.Key, out fields) {
 	q := c.Quota
+	query := queryQuota
 	switch q.ProviderID {
 	case "":
 		message := "此渠道未启用额度查询"
@@ -262,8 +268,14 @@ func (s *Server) queryQuotaProvider(ctx context.Context, c channel.Channel, keys
 		return
 	case "new-api", "sub2api":
 	default:
-		maps.Copy(out, quotaFailure("UNSUPPORTED", "额度插件未安装或加载失败，请检查插件目录并重启网关"))
-		return
+		plugin, ok := s.quotaPlugins.Find(q.ProviderID)
+		if !ok {
+			maps.Copy(out, quotaFailure("UNSUPPORTED", "额度插件未安装或加载失败，请检查插件目录并重启网关"))
+			return
+		}
+		query = func(ctx context.Context, c channel.Channel, secret string) fields {
+			return s.queryQuotaPlugin(ctx, plugin, c, secret)
+		}
 	}
 	if q.CredentialSource == "DEDICATED" {
 		if q.Ciphertext == "" {
@@ -276,7 +288,7 @@ func (s *Server) queryQuotaProvider(ctx context.Context, c channel.Channel, keys
 			return
 		}
 		out["credentialSource"] = "DEDICATED"
-		maps.Copy(out, queryQuota(ctx, c, secret))
+		maps.Copy(out, query(ctx, c, secret))
 		return
 	}
 	if len(keys) == 0 {
@@ -302,7 +314,7 @@ func (s *Server) queryQuotaProvider(ctx context.Context, c channel.Channel, keys
 		ref := fields{"id": k.ID, "name": name}
 		refs = append(refs, ref)
 		out["queryKey"], out["attemptedKeys"], out["credentialSource"] = ref, refs, "CHANNEL_KEY"
-		result = queryQuota(ctx, c, secret)
+		result = query(ctx, c, secret)
 		if result["status"] != "AUTHENTICATION_FAILED" {
 			break
 		}

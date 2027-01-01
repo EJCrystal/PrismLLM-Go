@@ -103,11 +103,30 @@ var referenceCache struct {
 	snapshot            catalogIndex
 }
 
+// runReferenceRefresh preloads prices and refreshes the snapshot before its daily expiry.
+func (s *Server) runReferenceRefresh(ctx context.Context) {
+	ticker := time.NewTimer(23 * time.Hour)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		s.loadReferenceCatalog(ctx, 23*time.Hour)
+		ticker.Reset(23 * time.Hour)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 func (s *Server) referenceCatalog(ctx context.Context) catalogIndex {
+	return s.loadReferenceCatalog(ctx, 24*time.Hour)
+}
+
+func (s *Server) loadReferenceCatalog(ctx context.Context, maxAge time.Duration) catalogIndex {
 	cache := &referenceCache
 	cache.Lock()
 	defer cache.Unlock()
-	if time.Since(cache.loaded) >= 24*time.Hour && time.Since(cache.lastAttempt) >= time.Minute {
+	if time.Since(cache.loaded) >= maxAge && time.Since(cache.lastAttempt) >= time.Minute {
 		cache.lastAttempt = time.Now()
 		if snapshot, err := s.fetchCatalog(ctx); err == nil {
 			cache.snapshot, cache.loaded = snapshot, time.Now()

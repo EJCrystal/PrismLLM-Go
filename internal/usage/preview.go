@@ -103,27 +103,23 @@ func (s *Service) Preview(ctx context.Context, targets []QuotaTarget, now time.T
 	return blocked, nil
 }
 
-// Snapshot pending quota windows before reading their ledger. A persisted
-// receipt means the event can still be waiting for its log without blocking quota.
-func (s *Service) pendingQuota(ctx context.Context, windows map[quotaWindow]bool) (map[string]string, error) {
-	blocked := map[string]string{}
+// matchingCharges reads memory before disk because retries move events from
+// memory into the journal. Both admission and preview use the same windows.
+func (s *Service) matchingCharges(ctx context.Context, windows map[quotaWindow]bool) ([]journalCharge, error) {
 	if len(windows) == 0 {
-		return blocked, nil
+		return nil, nil
 	}
 	hashes := map[string]bool{}
+	hasChannel := false
 	for w := range windows {
 		hashes[journalKey(w.id)] = true
+		hasChannel = hasChannel || w.channel
 	}
-	events := map[string][]string{}
+	var charges []journalCharge
 	add := func(e usageEvent) {
-		for _, l := range []Lease{e.Client, e.Upstream} {
-			if windows[window(l)] && !l.Blocked {
-				events[e.ID] = append(events[e.ID], l.KeyID)
-			}
-		}
-		for _, c := range e.Charges {
-			if windows[window(c.Lease)] && !c.Lease.Blocked {
-				events[e.ID] = append(events[e.ID], c.Lease.KeyID)
+		for _, charge := range e.quotaCharges() {
+			if windows[window(charge.Lease)] {
+				charges = append(charges, charge)
 			}
 		}
 	}
@@ -145,7 +141,7 @@ func (s *Service) pendingQuota(ctx context.Context, windows map[quotaWindow]bool
 		}
 		clientHash, rest, _ := strings.Cut(name, "-")
 		upstreamHash, _, _ := strings.Cut(rest, "-")
-		if !hashes[clientHash] && !hashes[upstreamHash] && upstreamHash != "multi" {
+		if !hashes[clientHash] && !hashes[upstreamHash] && !(hasChannel && upstreamHash == "multi") {
 			continue
 		}
 		e, err := s.readEvent(name)
@@ -157,15 +153,24 @@ func (s *Service) pendingQuota(ctx context.Context, windows map[quotaWindow]bool
 		}
 		add(e)
 	}
-	if len(events) == 0 {
-		return blocked, nil
+	return charges, ctx.Err()
+}
+
+// pendingQuota excludes both completed events and individually settled charges.
+func (s *Service) pendingQuota(ctx context.Context, windows map[quotaWindow]bool) (map[string]string, error) {
+	blocked := map[string]string{}
+	charges, err := s.matchingCharges(ctx, windows)
+	if err != nil || len(charges) == 0 {
+		return blocked, err
 	}
-	ids := make([]string, 0, len(events))
-	for id := range events {
-		ids = append(ids, id)
+	var keys, events, receipts []string
+	for _, charge := range charges {
+		keys = append(keys, charge.Lease.KeyID)
+		events = append(events, charge.eventID)
+		receipts = append(receipts, charge.receiptID)
 	}
-	rows, err := s.db.QueryContext(ctx, `select p.id from unnest($1::text[]) as p(id)
-		where not exists (select 1 from durable_quota_receipts r where r.event_id=p.id)`, ids)
+	rows, err := s.db.QueryContext(ctx, `select distinct p.key_id from unnest($1::text[],$2::text[],$3::text[]) as p(key_id,event_id,receipt_id)
+		where not exists (select 1 from durable_quota_receipts r where r.event_id in (p.event_id,p.receipt_id))`, keys, events, receipts)
 	if err != nil {
 		return nil, err
 	}
@@ -175,9 +180,7 @@ func (s *Service) pendingQuota(ctx context.Context, windows map[quotaWindow]bool
 		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		for _, key := range events[id] {
-			blocked[key] = "quota_pending"
-		}
+		blocked[id] = "quota_pending"
 	}
 	return blocked, rows.Err()
 }

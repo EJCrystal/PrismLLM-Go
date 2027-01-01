@@ -128,10 +128,7 @@ func translateChoice(from, to string, in, out object) error {
 		cfg := obj(obj(in["toolConfig"])["functionCallingConfig"])
 		mode = strings.ToLower(str(cfg["mode"]))
 		names := list(cfg["allowedFunctionNames"])
-		if len(names) > 1 {
-			return unsupported("toolConfig.functionCallingConfig.allowedFunctionNames")
-		}
-		if len(names) == 1 {
+		if mode == "any" && len(names) > 0 {
 			name = str(names[0])
 		}
 	}

@@ -350,13 +350,29 @@ func (s *Service) Run(ctx context.Context) {
 			}
 		}
 	})
+	// The shutdown timer also bounds an observation already inside a transaction.
+	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { time.AfterFunc(2*time.Second, cancel) })
+	defer stop()
 	var processed uint64
 	for {
 		select {
 		case <-ctx.Done():
+			for work.Err() == nil {
+				select {
+				case o := <-q.observations:
+					if err := s.handleObservation(work, o, &processed); err != nil {
+						log.Printf("notification shutdown observation: %T", err)
+						return
+					}
+				default:
+					return
+				}
+			}
 			return
 		case o := <-q.observations:
-			if err := s.handleObservation(ctx, o, &processed); err != nil && ctx.Err() == nil {
+			if err := s.handleObservation(work, o, &processed); err != nil && work.Err() == nil {
 				q.mu.Lock()
 				q.generation++
 				q.mu.Unlock()

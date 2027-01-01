@@ -9,7 +9,7 @@ import { quotaDraftSignature, validateQuotaDraft, type ChannelQuotaDraft } from 
  * @param {string[]} authorizedModels 已授权上游模型
  * @param {Record<string, string>} canonicalModels 上游模型到对外 ID 的映射
  * @param {Record<string, {canonicalModelId: string|null, mappingSource: string|null}>} originalMappings 编辑前的映射
- * @param {Array<object>} keys 渠道密钥草稿；省略时使用旧版单凭据字段
+ * @param {Array<object>} keys 省略时使用旧版单凭据字段，显式空数组保留给服务端校验
  * @returns {object}
  */
 export interface ChannelFormDraft {
@@ -277,8 +277,8 @@ export function buildChannelPayload(
   if (form.requestOverrides != null) payload.requestOverrides = form.requestOverrides
   if (form.requestPassthrough != null) payload.requestPassthrough = form.requestPassthrough
   if (form.responsesWebSocket != null) payload.responsesWebSocket = form.responsesWebSocket
-  // 开关关闭时不提交隐藏的输入，保留服务端已保存的名单。
-  if (form.requestPassthrough && form.requestPassthroughHeadersText != null) {
+  // 开关只决定名单是否生效。即使保存前关闭透传，也要提交编辑或清空操作。
+  if (form.requestPassthroughHeadersText != null) {
     const names = form.requestPassthroughHeadersText.split(/[,，\r\n]/).map(name => name.trim().toLowerCase()).filter(Boolean)
     payload.requestPassthroughHeaders = [...new Set(names)]
   }

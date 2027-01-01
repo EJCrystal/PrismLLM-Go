@@ -218,7 +218,7 @@ describe('ModelRouteLiveView 实时路由页面', () => {
   }
 
   const makeScore = (overrides = {}) => ({
-    total: 0.76, success: 0.32, latency: 0.24, load: 0.20,
+    total: 0.56, success: 0.32, latency: 0.24, load: 0.20,
     samples: 120, liveSamples: 8, successSource: 'live', latencySource: 'historical', groupSize: 1,
     applied: true, reason: null, sampledAt: Date.now() - 100, stream: true, protocol: 'chat_completions',
     ...overrides,
@@ -229,7 +229,7 @@ describe('ModelRouteLiveView 实时路由页面', () => {
     snapshot.traces[0].candidates[0].score = makeScore({ total: 0.71, sampledAt: Date.now() - 1200 })
     await mount()
     const score = host.querySelector('.routing-score[data-kind="current"]')
-    assert.match(text(score.querySelector('summary')), /当前参考分\s*76.0 \/ 100/)
+    assert.match(text(score.querySelector('summary')), /当前参考分\s*56.0 \/ 100/)
     assert.equal(score.querySelector('.routing-score-detail'), null, 'closed score details should not render hidden metric rows')
     score.open = true
     score.dispatchEvent(new Event('toggle'))
@@ -259,6 +259,28 @@ describe('ModelRouteLiveView 实时路由页面', () => {
     assert.match(text(host.querySelector('.routing-score[data-kind="decision"] summary')), /决策分\s*71.0/)
     assert.equal(host.querySelector('.live-wire.is-active'), wire)
     assert.equal(host.querySelector('.live-flight:not(.is-return)'), flight)
+  })
+
+  it('按当次快照展示评分权重、首选顺位和实际亲和改序', async () => {
+    snapshot.routes[0].candidates[0].score = makeScore({ total: 0.70, quality: 0.70, routeWeight: 100 })
+    snapshot.traces[0].candidates[0].score = makeScore({
+      total: 0.35, quality: 0.70, routeWeight: 50, preferredRank: 2, affinityPromoted: true,
+    })
+    await mount()
+    host.querySelector('.live-trace-button').click()
+    await settle()
+    const current = host.querySelector('.routing-score[data-kind="current"]')
+    const decision = host.querySelector('.routing-score[data-kind="decision"]')
+    for (const score of [current, decision]) {
+      score.open = true
+      score.dispatchEvent(new Event('toggle'))
+    }
+    await settle()
+    assert.match(text(current), /基础分 70.0 × 密钥权重 100% ≈ 70.0 分/)
+    assert.doesNotMatch(text(current), /缓存亲和|首选顺位第/)
+    assert.match(text(decision), /基础分 70.0 × 密钥权重 50% ≈ 35.0 分/)
+    assert.match(text(decision), /首选顺位第 2 位/)
+    assert.match(text(decision), /缓存亲和将此密钥提前到首位/)
   })
 
   it('区分冷却兜底参考分、全池兜底决策分与常规决策分', async () => {
@@ -302,9 +324,10 @@ describe('ModelRouteLiveView 实时路由页面', () => {
     await settle()
     assert.match(text(scores[0]), /未参与排序/)
     assert.match(text(scores[0]), /样本不足/)
+    assert.doesNotMatch(text(scores[0]), /基础分|密钥权重 \d+%|缓存亲和|首选顺位第/)
     assert.match(text(scores[0]), /中性值/)
     assert.match(text(scores[0]), /非流式 · 总耗时/)
-    assert.match(text(scores[1]), /空闲度贡献20.0/)
+    assert.match(text(scores[1]), /空闲度（同分参考）20.0/)
     assert.doesNotMatch(text(scores[1]), /权重贡献/)
     assert.match(text(scores[1]), /2 个别名取均值/)
     assert.match(text(host.querySelector('.routing-score-unavailable')), /当前参考分 —/)
@@ -332,7 +355,7 @@ describe('ModelRouteLiveView 实时路由页面', () => {
     await settle()
     const candidate = [...host.querySelectorAll('.live-candidate')].find(node => text(node).includes('demo-user@example.com'))
     assert.equal(candidate.querySelector('.routing-score'), first)
-    assert.match(text(first.querySelector('summary')), /76.0/)
+    assert.match(text(first.querySelector('summary')), /56.0/)
   })
 
   it('配置变更事件及时刷新参考分，不会改变历史决策分', async () => {
@@ -407,7 +430,7 @@ describe('ModelRouteLiveView 实时路由页面', () => {
     score.dispatchEvent(new Event('toggle'))
     await settle()
     assert.match(text(score), /未参与排序/)
-    assert.match(text(score), /综合评分决定候选尝试顺序/)
+    assert.match(text(score), /综合评分由成功率和延迟决定/)
     assert.match(text(score), /3 个别名取均值/)
   })
 
@@ -468,6 +491,7 @@ describe('ModelRouteLiveView 实时路由页面', () => {
     assert.ok(host.querySelector('.live-wire.is-failed'), 'failed attempt should draw a failed wire when its trace is selected')
     assert.match(host.querySelector('.live-wire.is-failed').getAttribute('d'), /540 166$/)
     assert.match(text(host.querySelector('.live-trace-detail')), /故障切换自 #1/)
+    assert.match(text(host.querySelector('.live-diagnosis')), /故障切换 1 次.*重试成功/)
 
     const activeTrace = host.querySelector('.live-trace-button')
     activeTrace.click()
@@ -764,6 +788,25 @@ describe('ModelRouteLiveView 实时路由页面', () => {
     assert.equal(traces.length, 2)
     assert.match(text(host), /重试成功/)
     assert.match(text(host), /no_candidate/)
+  })
+
+  it('Responses 取消在请求、候选和尝试中都显示为取消，不计入失败', async () => {
+    const trace = snapshot.traces[0]
+    const terminal = { state: 'failed', statusCode: 200, errorCode: 'responses_cancelled', finishedAt: snapshot.sampledAt }
+    Object.assign(trace, terminal)
+    Object.assign(trace.attempts[0], terminal)
+    snapshot.traces = [trace]
+    Object.assign(snapshot.routes[0].candidates[0], {
+      state: 'cancelled', activeRequests: 0, lastErrorCode: 'responses_cancelled', lastStatusCode: 200,
+    })
+    await mount()
+    assert.equal(text(host.querySelector('.live-trace-badge.is-warning')), '已取消')
+    assert.match(text(host.querySelector('.live-stats')), /0 失败/)
+    assert.match(text(host.querySelector('.live-candidate')), /已取消/)
+    host.querySelector('.live-trace-button').click()
+    await settle()
+    assert.equal(text(host.querySelector('.live-attempt-state.is-warning')), '客户端取消')
+    assert.equal(host.querySelector('.live-wire.is-failed'), null)
   })
 
   it('收到 routing 实时事件后重新读取快照', async () => {
@@ -1660,7 +1703,7 @@ describe('ModelRouteLiveView 实时路由页面', () => {
       assert.equal(pendingSignal.aborted, true)
       assert.match(text(host), /实时路由刷新超时，正在显示上次结果/)
       assert.equal(refresh.disabled, false)
-      assert.match(text(host.querySelector('.routing-score[data-kind="current"] summary')), /76.0/)
+      assert.match(text(host.querySelector('.routing-score[data-kind="current"] summary')), /56.0/)
     } finally {
       mock.timers.reset()
     }

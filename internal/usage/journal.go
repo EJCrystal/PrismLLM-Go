@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -41,10 +42,62 @@ func (e usageEvent) filename() string {
 	return journalKey(e.Client.KeyID) + "-" + upstream + "-" + e.ID + ".usage"
 }
 
-func (e usageEvent) involves(keyID string) bool {
-	return e.Client.KeyID == keyID || e.Upstream.KeyID == keyID || slices.ContainsFunc(e.Charges, func(c Charge) bool {
-		return c.Lease.KeyID == keyID
-	})
+// journalCharge identifies one charge within an immutable usage-v1 event.
+type journalCharge struct {
+	Charge
+	eventID, receiptID string
+}
+
+// quotaCharges assigns stable ordinals before sorting. The original client and
+// upstream fields always occupy slots 0 and 1, even in multi-attempt events.
+func (e usageEvent) quotaCharges() []journalCharge {
+	charges := make([]journalCharge, 0, len(e.Charges)+2)
+	add := func(i int, c Charge) {
+		if c.Lease.KeyID == "" || c.Lease.Blocked {
+			return
+		}
+		// The prefix distinguishes partial receipts from legacy event UUIDs.
+		id := "q:" + credential.Hash(fmt.Sprintf("%s:%d", e.ID, i))[:32]
+		charges = append(charges, journalCharge{c, e.ID, id})
+	}
+	tokens := e.Log.AccountedTokens()
+	add(0, Charge{e.Client, tokens, e.Log.Cost})
+	add(1, Charge{e.Upstream, tokens, e.Log.Cost})
+	for i, c := range e.Charges {
+		add(i+2, c)
+	}
+	return charges
+}
+
+// replayWindow runs inside Reserve's credential lock. A receipt is durable only
+// if its charge commits alongside it. Unrelated attempts remain for the worker.
+func (s *Service) replayWindow(ctx context.Context, tx *sql.Tx, w quotaWindow) error {
+	charges, err := s.matchingCharges(ctx, map[quotaWindow]bool{w: true})
+	if err != nil || len(charges) == 0 {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "set local statement_timeout='3s'")
+	if err != nil {
+		return err
+	}
+	for _, charge := range charges {
+		result, err := tx.ExecContext(ctx, `insert into durable_quota_receipts(event_id,created_at)
+			select $1,$2 where not exists (select 1 from durable_quota_receipts where event_id=$3)
+			on conflict do nothing`, charge.receiptID, time.Now().UnixMilli(), charge.eventID)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			if err := charge.addUsage(ctx, tx); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Service) writeEvent(e usageEvent) error {
@@ -98,25 +151,25 @@ func (s *Service) apply(ctx context.Context, e usageEvent, logs bool) (int64, er
 			return 0, err
 		}
 	} else {
-		tokens := e.Log.AccountedTokens()
-		if err = e.Client.settle(ctx, tx, tokens, e.Log.Cost); err != nil {
-			return 0, err
-		}
-		// The original journal format stored the final upstream lease.
-		if err = e.Upstream.settle(ctx, tx, tokens, e.Log.Cost); err != nil {
-			return 0, err
-		}
-		charges := slices.Clone(e.Charges)
-		// Acquire upstream key row locks in the same order across concurrent failovers.
-		slices.SortStableFunc(charges, func(a, b Charge) int { return cmp.Compare(a.Lease.KeyID, b.Lease.KeyID) })
+		charges := e.quotaCharges()
+		// Lock client keys before upstream keys, then order by ID across failovers.
+		slices.SortStableFunc(charges, func(a, b journalCharge) int {
+			if a.Lease.Channel != b.Lease.Channel {
+				if a.Lease.Channel {
+					return 1
+				}
+				return -1
+			}
+			return cmp.Compare(a.Lease.KeyID, b.Lease.KeyID)
+		})
 		for _, charge := range charges {
-			if err = charge.Lease.settle(ctx, tx, charge.Tokens, charge.Cost); err != nil {
+			if err = charge.settle(ctx, tx); err != nil {
 				return 0, err
 			}
 		}
 	}
 	err = tx.Commit()
-	if err == nil && logs {
+	if err == nil && logs && s.onLog != nil {
 		s.onLog()
 	}
 	return id, err
@@ -137,14 +190,7 @@ func (s *Service) persist(ctx context.Context, e usageEvent) (int64, error, erro
 	return id, quotaErr, logErr
 }
 
-func (s *Service) replayPending(ctx context.Context, keyID string) error {
-	if keyID != "" {
-		// Read memory first. Retries remove entries from memory only after
-		// writing them to the journal or committing their quota transaction.
-		if err := s.replayUnpersistedQuota(ctx, keyID); err != nil {
-			return err
-		}
-	}
+func (s *Service) replayPending(ctx context.Context) error {
 	entries, err := os.ReadDir(journalDir())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -152,7 +198,6 @@ func (s *Service) replayPending(ctx context.Context, keyID string) error {
 	if err != nil {
 		return err
 	}
-	key := journalKey(keyID)
 	var firstErr error
 	for _, entry := range entries {
 		if ctx.Err() != nil {
@@ -162,25 +207,13 @@ func (s *Service) replayPending(ctx context.Context, keyID string) error {
 		if entry.IsDir() || !strings.HasSuffix(name, ".usage") {
 			continue
 		}
-		direct := strings.HasPrefix(name, key+"-") || strings.Contains(name, "-"+key+"-")
-		if keyID != "" && !direct && !strings.Contains(name, "-multi-") {
-			continue
-		}
 		e, err := s.readEvent(name)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err == nil {
-			if keyID != "" {
-				if !e.involves(keyID) {
-					continue
-				}
-				// A pending historical log does not block a new admission.
-				_, err = s.apply(ctx, e, false)
-			} else {
-				_, qErr, lErr := s.persist(ctx, e)
-				err = errors.Join(qErr, lErr)
-			}
+			_, qErr, lErr := s.persist(ctx, e)
+			err = errors.Join(qErr, lErr)
 		}
 		if err != nil && firstErr == nil {
 			firstErr = err

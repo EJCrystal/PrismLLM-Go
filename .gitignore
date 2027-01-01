@@ -6,6 +6,8 @@ data/
 prismllm
 !cmd/prismllm/
 *.test
+__pycache__/
+*.py[cod]
 .idea/
 .DS_Store
 .codegraph/

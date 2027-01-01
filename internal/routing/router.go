@@ -16,6 +16,7 @@ type Router struct {
 	db               *sql.DB
 	instance         string
 	changes          atomic.Uint64
+	traceChanges     atomic.Uint64
 	cooldownHistory  cooldownHistory
 	cooldownMu       sync.Mutex
 	cooldowns        map[string]cooldownState
@@ -23,13 +24,14 @@ type Router struct {
 	cooldownPending  map[string]cooldownWrite
 	cooldownSignal   chan struct{}
 
-	mu       sync.Mutex
-	rates    map[string]*rateState
-	samples  map[string]*sample
-	history  map[string]historySample
-	bindings map[string]affinityBinding
-	traces   []fields
-	seq      uint64
+	mu             sync.Mutex
+	rates          map[string]*rateState
+	samples        map[string]*sample
+	history        map[string]qualitySample
+	bindings       map[string]affinityBinding
+	bindingVersion uint64
+	traces         []fields
+	seq            uint64
 }
 
 func New(db *sql.DB) *Router {
@@ -46,5 +48,8 @@ func New(db *sql.DB) *Router {
 	}
 }
 
-// Changes lets admin subscribers detect activity since their last snapshot.
+// Changes reports occupancy changes since the last admission or release.
 func (rt *Router) Changes() uint64 { return rt.changes.Load() }
+
+// TraceChanges tracks live routing updates independently of occupancy changes.
+func (rt *Router) TraceChanges() uint64 { return rt.traceChanges.Load() }

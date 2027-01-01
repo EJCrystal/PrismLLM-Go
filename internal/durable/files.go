@@ -21,6 +21,14 @@ func Write(dir, name, aad string, vault *credential.Vault, event any) error {
 	if err != nil {
 		return err
 	}
+	err = writeFile(dir, name, nonce+":"+sealed)
+	if err != nil && releaseReserve(filepath.Dir(dir), err) {
+		return writeFile(dir, name, nonce+":"+sealed)
+	}
+	return err
+}
+
+func writeFile(dir, name, contents string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -29,16 +37,13 @@ func Write(dir, name, aad string, vault *credential.Vault, event any) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	_, writeErr := tmp.WriteString(nonce + ":" + sealed)
+	_, writeErr := tmp.WriteString(contents)
 	syncErr := tmp.Sync()
 	closeErr := tmp.Close()
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp.Name(), filepath.Join(dir, name)); err != nil {
-		return err
-	}
-	return syncDirectory(dir)
+	return publish(tmp.Name(), filepath.Join(dir, name), dir)
 }
 
 func Read(dir, name, aad string, vault *credential.Vault, event any) error {
@@ -67,13 +72,4 @@ func Probe(dir string) error {
 	closeErr := f.Close()
 	removeErr := os.Remove(f.Name())
 	return errors.Join(writeErr, syncErr, closeErr, removeErr)
-}
-
-func syncDirectory(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
 }

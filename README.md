@@ -1,6 +1,6 @@
 # PrismLLM-Go
 
-PrismLLM 的 Go 版单实例 LLM 网关。Go 服务同时提供模型 API 和 Vue 3 管理台，数据存入 PostgreSQL。前端构建后可随网关一起部署。Sub2API 和 New API 额度查询已内置为 Go 适配器，原 JVM SPI 插件需要单独移植。
+PrismLLM 的 Go 版单实例 LLM 网关。Go 服务同时提供模型 API 和 Vue 3 管理台，数据存入 PostgreSQL。前端构建后可随网关一起部署。网关内置 Sub2API、New API 额度查询和 local、manxue 判分器，并支持本地进程插件。
 
 ## 使用 Docker Compose
 
@@ -74,13 +74,36 @@ go build -o prismllm ./cmd/prismllm
 
 网关按模型映射、渠道和凭据的优先顺序、密钥授权、限流和冷却状态选择上游。四种协议支持原生转发以及请求、响应和 SSE 事件转换。目标协议无法表达的扩展字段可能产生 `protocol_conversion_unsupported`。管理台可配置模型价格、配额、请求覆盖、日志保留、模型检测和通知。调用方密钥可配置请求透传策略。
 
+渠道检测页提供连通性、模型指纹和智商测试。指纹检测使用内嵌参考库；智商测试支持鹈鹕、糖果及自定义数字/文本题库，可选择本地、满血 AI 或进程判分器。原生透传渠道的连通性测试使用固定测试正文，Responses 渠道启用 WebSocket 后还可检测单轮请求或完整会话，完整会话覆盖续接、工具结果回传和取消。检测会直接调用上游，可能产生上游费用。
+
 ## 从 Kotlin 版迁移
 
 迁移以 Kotlin `main` 的 `d9db4dc6` 提交为基准。Go 二进制内嵌 `internal/store/migration` 下 V1 至 V120 的原版 SQL 脚本。启动时读取 `flyway_schema_history`，核对版本和校验和，在事务中应用待执行脚本。已应用早期 Go 版 V107 的数据库会在同一事务中补齐上游 DDL 并更新校验和。未知版本或其他校验和冲突会中止启动。
 
 V108 删除旧请求脱敏数据和配置，V119 删除网关联网搜索设置。升级前备份数据库，在副本上验证迁移。默认 Compose 项目会创建自己的 PostgreSQL 数据卷。用 Compose 切换时，先启动 `postgres` 服务，将包含 `flyway_schema_history` 的数据库备份恢复到其中的 `llm_gateway` 数据库，再启动 `gateway` 服务。也可以直接运行 Go 二进制，通过 `DATABASE_URL` 指向要迁移的数据库。
 
-切换实例时沿用原来的 `GATEWAY_MASTER_KEY`。暂停 Kotlin 的代理流量和管理写入，等 `gateway_durable_write_pending` 和 `gateway_durable_write_unpersisted` 都为零，再停机检查旧补写目录中的 `.event` 文件已清空。留存旧补写卷，并给 Go 使用独立可写的补写卷。Go 实例会重放 `DURABLE_WRITE_DIRECTORY` 下的 `usage-v1`、`key-outcome-v1` 和 `admin-audit-v1` 事件。Kotlin 的第三方 `IqJudge` 和 `ChannelQuotaProvider` JAR 扩展需要单独移植。
+切换实例时沿用原来的 `GATEWAY_MASTER_KEY` 和数据库。先暂停 Kotlin 的代理流量和管理写入，待内存中尚未落盘的事件写入后停机，备份补写卷，再将该卷挂载到 Go 的 `DURABLE_WRITE_DIRECTORY`。Go 启动时按文件名顺序回放根目录中的 Kotlin V1、V2 `.event` 文件，按原始回执去重，成功后移除文件。解密或回放失败时保留该文件并中止启动，修复后可以重试。Go 后续使用 `usage-v1`、`key-outcome-v1` 和 `admin-audit-v1` 三个子目录，三者共用 4 MiB 的磁盘应急预留。
+
+## 第三方插件
+
+网关启动时从 `IQ_JUDGE_PLUGIN_DIR`（默认 `plugins/iq-judges`）和 `QUOTA_PLUGIN_DIR`（默认 `plugins`）分别加载判分器和额度插件。每个插件包含同目录的 `acme.plugin.json` 和可执行文件 `acme`（Windows 为 `acme.exe`）。插件 ID 使用小写字母或数字开头，可含 `._-`，最长 64 个字符。以下是清单示例。
+
+```json
+{"id":"acme","displayName":"Acme","description":"自定义判分器","apiVersion":1}
+```
+
+只安装可信的程序。容器可将插件目录只读挂载到 `/app/plugins`，并给 UID 10001 读取和执行权限。重启后即可在管理台选择插件。设置 `IQ_DEFAULT_JUDGE=acme` 可指定默认判分器。旧版 JVM SPI JAR 需用可执行程序封装或移植为下述 JSON 协议，可沿用原插件 ID。
+
+每次调用创建一个进程，从标准输入读取一个 UTF-8 JSON 对象，向标准输出写出一个不超过 64 KiB 的 JSON 对象并以状态码 0 退出。两类插件各最多并行执行 4 次。判分默认超时 60 秒（`IQ_JUDGE_TIMEOUT_MS`），额度查询共用 45 秒的请求时限。调用超时、取消或插件返回后，网关回收本次调用派生的子进程；Windows 使用 Job Object，Linux 使用独立进程组。
+
+- 判分器接收 `benchmark`、`model`、`html` 和 `structure`。结构信息包含 `checks`、`htmlPresent`、`svgPresent`、`animationPresent`、`selfContained`。可返回 `{"verdict":"passed","label":"通过","score":95,"reason":"符合要求","details":{}}`。判定值支持 `passed`、`incorrect`、`review`、`failed`，分数范围 0 至 100，附加信息为字符串键值对。
+- 额度插件接收 `channelId`、`baseUrl`、`authType`、`credential` 和 JSON 字符串 `configJson`。凭据仅供本次查询，避免记录或回传。可返回 `{"status":"AVAILABLE","remaining":"12.34","unit":"USD"}`。状态支持 `AVAILABLE`、`UNLIMITED`、`UNSUPPORTED`、`AUTHENTICATION_FAILED`、`RATE_LIMITED`、`ERROR`。可用余额必须给出 `remaining`，允许负数，`used` 和 `limit` 为可选非负数。错误信息用 `message` 返回。
+
+## 仓库自动化
+
+主分支 CI 通过后，发布工作流将当前提交的镜像推送到 GHCR，使用 `sha-<提交哈希>` 和 `main` 标签。迁移守卫在 PR 和主分支推送时检查 `internal/store/migration`，仅允许新增 `V<整数>__<描述>.sql` 文件。
+
+每周一 03:17 UTC 自动检查指纹库，也可从 Actions 手动指定上游版本。工作流校验参考数据并运行 Go 指纹测试，发现更新时创建或刷新 PR，等待 Go/PostgreSQL、前端、监控工作流和迁移守卫四项检查成功后 squash 合并。合并前核对 PR 提交，检查失败、提交变更或等待超时都会停止。需配置拥有仓库内容和 PR 写权限的 `PR_AGENT_TRIGGER_TOKEN` 以触发分支 CI，并允许该身份合并 PR。可在本地运行 `python3 scripts/update_fingerprint_bank.py --dry-run` 预览变更。
 
 ## 验证
 

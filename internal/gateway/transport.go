@@ -118,7 +118,7 @@ func passQuery(target *url.URL, raw string) (string, error) {
 	if raw == "" {
 		return "none", nil
 	}
-	reserved := map[string]bool{"key": true, "api_key": true, "apikey": true, "api-key": true, "token": true, "access_token": true, "auth": true, "authorization": true, "signature": true}
+	reserved := map[string]bool{"key": true, "x-api-key": true, "x-goog-api-key": true, "api_key": true, "apikey": true, "api-key": true, "token": true, "access_token": true, "auth": true, "authorization": true, "signature": true}
 	for key := range target.Query() {
 		reserved[strings.ToLower(key)] = true
 	}

@@ -164,9 +164,33 @@ func (t *proxyTurn) streamResponse(ctx, attempt context.Context, cancel context.
 	}}
 	observed.LineLimit = max(1, config.Int("SSE_LINE_LIMIT_BYTES", 4<<20))
 	observed.NativeEventLimit = max(observed.LineLimit, upstreamBodyLimit())
+	observed.PrefixLimit = max(1, config.Int("SSE_PREFIX_LIMIT_BYTES", 2<<20))
 	var responseFailure, chatFailure *proxyFailure
+	if c.Target == protocol.Messages || c.Target == protocol.Gemini {
+		retryAfter := retryAfterHeader(resp.Header)
+		observed.ProviderError = func(event fields, raw []byte) bool {
+			status := providerStreamStatus(c.Target, event)
+			f := t.reportUpstream(status, raw, retryAfter, terminal, c.Target)
+			a.UpstreamErrorStatusCode, a.UpstreamErrorCode = status, l.UpstreamErrorCode
+			terminal.retryAfter = f.retryAfter
+			if !t.committed {
+				action, err := t.server.keyPolicy.RequestAction(ctx, c, a.StatusCode, a.UpstreamErrorCode, l.UpstreamErrorBody)
+				if err != nil && ctx.Err() == nil {
+					log.Printf("resolve %s key rule: %v", c.Target, err)
+				}
+				terminal.requestAction = []string{action}
+				if action == "FAILOVER" || canFailOver && f.retry && action != "FAIL_FAST" {
+					f.retry = true
+					responseFailure = f
+					return true
+				}
+			}
+			a.ErrorCode, a.ErrorMessage = c.Target+"_failed", "上游响应失败"
+			l.ErrorMessage = a.ErrorMessage
+			return false
+		}
+	}
 	if c.Target == protocol.Chat {
-		observed.PrefixLimit = max(1, config.Int("SSE_PREFIX_LIMIT_BYTES", 2<<20))
 		retryAfter := retryAfterHeader(resp.Header)
 		observed.ChatError = func(envelope fields, raw []byte) (abort, replay bool) {
 			chatFailure, replay = t.chatError(ctx, c, a, terminal, envelope, raw, retryAfter, canFailOver)
@@ -174,7 +198,6 @@ func (t *proxyTurn) streamResponse(ctx, attempt context.Context, cancel context.
 		}
 	}
 	if c.Target == protocol.Responses && l.Protocol == protocol.Responses {
-		observed.PrefixLimit = max(1, config.Int("SSE_PREFIX_LIMIT_BYTES", 2<<20))
 		observed.ResponsesEvent = func(event fields, outcome protocol.ResponsesOutcome, raw []byte) error {
 			detail, limited := t.recordResponsesTerminal(event, outcome, raw, a, terminal, retryAfterHeader(resp.Header))
 			if outcome.Code != "responses_failed" || detail == nil || t.committed {
@@ -217,7 +240,7 @@ func (t *proxyTurn) streamResponse(ctx, attempt context.Context, cancel context.
 		chatFailure.chatReplay = observed.ChatReplay
 		return chatFailure
 	}
-	if a.ErrorCode == "chat_failed" && t.committed && ctx.Err() == nil {
+	if (a.ErrorCode == "chat_failed" || a.ErrorCode == "messages_failed" || a.ErrorCode == "gemini_failed") && t.committed && ctx.Err() == nil {
 		return nil
 	}
 	if responseFailure != nil {
@@ -254,6 +277,34 @@ func (t *proxyTurn) streamResponse(ctx, attempt context.Context, cancel context.
 }
 
 var errResponsesPreCommit = errors.New("upstream Responses SSE failed before commit")
+
+// providerStreamStatus recovers the provider status inside a successful HTTP stream.
+func providerStreamStatus(provider string, event fields) int {
+	detail, _ := event["error"].(fields)
+	if provider == protocol.Gemini {
+		status, _ := strconv.Atoi(errorText(detail["code"]))
+		if status >= 400 && status <= 599 {
+			return status
+		}
+		return http.StatusInternalServerError
+	}
+	switch detail["type"] {
+	case "invalid_request_error":
+		return http.StatusBadRequest
+	case "authentication_error":
+		return http.StatusUnauthorized
+	case "permission_error":
+		return http.StatusForbidden
+	case "not_found_error":
+		return http.StatusNotFound
+	case "rate_limit_error":
+		return http.StatusTooManyRequests
+	case "overloaded_error":
+		return 529
+	default:
+		return http.StatusInternalServerError
+	}
+}
 
 // streamTerminal keeps rule input separate from the request log diagnostic.
 type streamTerminal struct {

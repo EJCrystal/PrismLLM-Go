@@ -16,6 +16,7 @@ import (
 	"unicode"
 
 	"github.com/EJCrystal/PrismLLM-Go/internal/channel"
+	"github.com/EJCrystal/PrismLLM-Go/internal/extension"
 	"github.com/EJCrystal/PrismLLM-Go/internal/requestlog"
 )
 
@@ -118,6 +119,51 @@ func (object *quotaObject) number(name string) *big.Rat {
 
 func quotaDecimal(n *big.Rat, digits int) string {
 	return strings.TrimRight(strings.TrimRight(n.FloatString(digits), "0"), ".")
+}
+
+// queryQuotaPlugin validates a plugin result before exposing or caching it.
+// Unknown balances stay absent and a negative wallet balance is permitted.
+func (s *Server) queryQuotaPlugin(ctx context.Context, p extension.Plugin, c channel.Channel, secret string) fields {
+	invalid := quotaFailure("ERROR", "额度插件查询失败或返回结果无效")
+	config, err := json.Marshal(c.Quota.Config)
+	if err != nil {
+		return invalid
+	}
+	req := fields{"channelId": c.ID, "baseUrl": c.BaseURL, "authType": c.AuthType, "credential": secret, "configJson": string(config)}
+	var reply struct {
+		Status, Unit, PlanName, Message string
+		Remaining, Used, Limit          *json.Number
+	}
+	if err := s.quotaPlugins.Call(ctx, p, req, &reply); err != nil {
+		return invalid
+	}
+	switch reply.Status {
+	case "AVAILABLE":
+		if reply.Remaining == nil {
+			return invalid
+		}
+	case "UNLIMITED":
+	case "UNSUPPORTED", "AUTHENTICATION_FAILED", "RATE_LIMITED", "ERROR":
+		if reply.Remaining != nil || reply.Used != nil || reply.Limit != nil {
+			return invalid
+		}
+	default:
+		return invalid
+	}
+	secrets := []string{secret}
+	out := fields{"status": reply.Status, "message": quotaText(reply.Message, 300, secrets),
+		"unit": quotaText(reply.Unit, 40, secrets), "planName": quotaText(reply.PlanName, 120, secrets)}
+	for field, value := range map[string]*json.Number{"remaining": reply.Remaining, "used": reply.Used, "limit": reply.Limit} {
+		if value == nil {
+			continue
+		}
+		number := quotaNumber(*value)
+		if number == nil || field != "remaining" && number.Sign() < 0 {
+			return invalid
+		}
+		out[field] = quotaDecimal(number, 20)
+	}
+	return out
 }
 
 func queryQuota(ctx context.Context, c channel.Channel, secret string) fields {

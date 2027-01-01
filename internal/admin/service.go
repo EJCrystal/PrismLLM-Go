@@ -25,13 +25,18 @@ type Service struct {
 	activity   Activity
 	done       <-chan struct{}
 	sessionsMu sync.Mutex
+	instance   string
+	streams    chan struct{}
 	providers  atomic.Uint64
 	logs       atomic.Uint64
 }
 
 // New ties the lifetime of admin event streams to ctx.
 func New(ctx context.Context, db *sql.DB, sourceIP func(*http.Request) string, activity Activity) *Service {
-	return &Service{db: db, sourceIP: sourceIP, activity: activity, done: ctx.Done()}
+	return &Service{
+		db: db, sourceIP: sourceIP, activity: activity, done: ctx.Done(),
+		instance: store.NewID(), streams: make(chan struct{}, 32),
+	}
 }
 
 func (s *Service) SetMetrics(m *metrics.Registry) { s.metrics = m }

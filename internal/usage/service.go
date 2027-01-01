@@ -45,7 +45,7 @@ func (s *Service) Run(ctx context.Context) {
 	s.journal.init.Do(s.refreshStorage)
 	for ctx.Err() == nil {
 		s.retryUnpersisted(ctx)
-		if err := s.replayPending(ctx, ""); err != nil && ctx.Err() == nil {
+		if err := s.replayPending(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("usage replay pending: %T", err)
 		}
 		s.refreshStorage()
@@ -59,6 +59,8 @@ func (s *Service) Run(ctx context.Context) {
 
 // Finish records the request and charges its leases even if the caller has disconnected.
 func (s *Service) Finish(ctx context.Context, l requestlog.Entry, client Lease, upstream []Charge) (int64, error) {
+	// Reports use completion time. Quota charges retain their admission windows.
+	l.CreatedAt = time.Now().UnixMilli()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	s.logs.Prepare(ctx, &l)

@@ -14,12 +14,15 @@ describe('渠道请求透传', () => {
     }
   })
   it('附加白名单支持逗号、换行和去重，清空时显式提交空数组', () => {
-    const payload = requestPassthroughHeadersText => buildChannelPayload(
-      { ...base, requestPassthrough: true, requestPassthroughHeadersText }, ['m1'], {}, {}, [],
+    const payload = (requestPassthroughHeadersText, requestPassthrough = true) => buildChannelPayload(
+      { ...base, requestPassthrough, requestPassthroughHeadersText }, ['m1'], {}, {}, [],
     )
     assert.deepEqual(payload(' X-Agent-Feature, X-App-Version\r\nx-agent-feature，X-Other ').requestPassthroughHeaders,
       ['x-agent-feature', 'x-app-version', 'x-other'])
     assert.deepEqual(payload(' , \n').requestPassthroughHeaders, [])
+    assert.deepEqual(payload('X-Added, x-added', false).requestPassthroughHeaders, ['x-added'])
+    assert.deepEqual(payload('', false).requestPassthroughHeaders, [])
+    assert.equal('requestPassthroughHeaders' in payload(undefined, false), false)
   })
   it('旧表单和单独启停渠道时省略透传字段', () => {
     assert.equal('requestPassthrough' in buildChannelPayload(base, ['m1'], {}, {}, []), false)
@@ -272,12 +275,38 @@ describe('channelForm: 渠道保存请求体', () => {
     assert.equal('weight' in result.keys[0], false)
   })
 
-  it('启停渠道只提交状态与版本', () => {
-    assert.deepEqual(buildChannelTogglePayload({ modelMappingRevision: 7, authType: 'anthropic' }, false), {
-      enabled: false,
-      expectedModelMappingRevision: 7,
-    })
-    assert.deepEqual(buildChannelTogglePayload({}, true), { enabled: true, expectedModelMappingRevision: 0 })
+  it('显式空密钥池保留空数组，只有省略密钥池才使用旧版单凭据', () => {
+    const form = { ...baseForm, credential: 'legacy' }
+    assert.equal(buildChannelPayload(form, [], {}).credential, 'legacy')
+    const empty = buildChannelPayload(form, [], {}, {}, [])
+    assert.deepEqual(empty.keys, [])
+    assert.equal(empty.credential, null)
+  })
+
+  it('行内启停只发送目标状态和读取时的版本', () => {
+    const channel = {
+      modelMappingRevision: 6,
+      name: 'anthropic',
+      baseUrl: 'https://api.anthropic.com/v1',
+      authType: 'anthropic',
+      protocols: ['messages', 'chat_completions', 'responses'],
+      enabled: true,
+    }
+
+    assert.deepEqual(buildChannelTogglePayload(channel, false), { enabled: false, expectedModelMappingRevision: 6 })
+  })
+
+  it('启停渠道时不重写按协议基础地址，避免旧列表覆盖服务端配置', () => {
+    const channel = {
+      name: 'anyrouter',
+      baseUrl: 'https://anyrouter.top/v1',
+      authType: 'bearer',
+      protocolAuthTypes: {},
+      protocolBaseUrls: { gemini: 'https://anyrouter.top/v1beta' },
+      protocols: ['chat_completions', 'gemini'],
+      enabled: true,
+    }
+    assert.equal('protocolBaseUrls' in buildChannelTogglePayload(channel, false), false)
   })
 
   it('探测协议时保留已有优先级并追加新协议', () => {

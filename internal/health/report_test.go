@@ -169,6 +169,56 @@ func TestHealthEndpointsAcceptShortWindowsAndSeparatePendingRecentData(t *testin
 	}
 }
 
+func TestCompactOverviewRefreshesCooldownsWithoutRequeryingHistory(t *testing.T) {
+	db := testdb.Open(t)
+	insertHealthChannel(t, db)
+	ctx := t.Context()
+	router := routing.New(db)
+	service := New(db, requestlog.New(ctx, db))
+	service.SetRouting(router)
+	mux := http.NewServeMux()
+	service.Register(mux)
+	type summary struct {
+		CoolingCandidates int
+		Metrics           Metrics
+		Requests          requestStats
+	}
+	read := func(query string) summary {
+		t.Helper()
+		response := httptest.NewRecorder()
+		mux.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/api/channel-health?window=24h"+query, nil))
+		var result struct{ Channels []summary }
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || len(result.Channels) != 1 {
+			t.Fatalf("unexpected health response: %s", response.Body)
+		}
+		return result.Channels[0]
+	}
+	if got := read("&compact=true"); got.CoolingCandidates != 0 || got.Metrics.Attempts != 0 {
+		t.Fatalf("initial overview: %+v", got)
+	}
+	_, err := db.ExecContext(ctx, `with log as (
+		insert into request_logs (request_id,alias,channel_id,protocol,status_code,total_ms,upstream_attempts,created_at,health_indexed)
+		values ('new','alias','channel','responses',200,100,1,$1,true) returning id, created_at)
+		insert into request_attempts (log_id,attempt_index,channel_id,outcome,status_code,elapsed_ms,created_at)
+		select id,1,'channel','SUCCESS',200,100,created_at from log`, time.Now().Add(-time.Minute).UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := routing.Candidate{Channel: &channel.Channel{ID: "channel"}, Key: &channel.Key{ID: "key"}, Upstream: "model"}
+	permit := router.AcquireCooldown(candidate, false)
+	defer permit.Release()
+	permit.Finish(requestlog.Attempt{StatusCode: 429, ErrorCode: "upstream_error", Retryable: true}, 0)
+	if got := read("&compact=true"); got.CoolingCandidates != 1 || got.Metrics.Attempts != 0 {
+		t.Fatalf("cached history and current cooldown: %+v", got)
+	}
+	if got := read("&compact=true&refresh=true"); got.Metrics.Attempts != 1 || got.Metrics.P95Total != nil || got.Requests.Requests != 0 {
+		t.Fatalf("refreshed compact overview: %+v", got)
+	}
+	if got := read(""); got.Metrics.P95Total == nil || got.Requests.Requests != 1 {
+		t.Fatalf("full overview: %+v", got)
+	}
+}
+
 func TestCooldownChangesReachChannelHealthDetail(t *testing.T) {
 	db := testdb.Open(t)
 	insertHealthChannel(t, db)

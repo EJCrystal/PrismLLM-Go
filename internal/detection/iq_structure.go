@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/andybalholm/cascadia"
 	"golang.org/x/net/html"
 )
 
@@ -18,6 +19,7 @@ var (
 	iqCamelCase       = regexp.MustCompile(`([a-z0-9])([A-Z])`)
 	iqBackground      = regexp.MustCompile(`(?i)(^|[ -])(sun|cloud|hill|mountain|road|ground|sky|sea|ocean|island|bush|tree)-?\d*([ -]|$)`)
 	iqBackgroundValue = regexp.MustCompile(`(?i)\bbackground(?:-color|-image)?\s*:\s*([^;}]+)`)
+	iqStylesheetRule  = regexp.MustCompile(`([^{}]+)\{([^{}]*)\}`)
 	iqFar             = regexp.MustCompile(`(?:^|-)\b(?:far|back)-.*?\b(?:leg|legs|thigh|foot|feet|ankle|shin|limb)(?:-|$)`)
 	iqNear            = regexp.MustCompile(`(?:^|-)\b(?:near|front)-.*?\b(?:leg|legs|thigh|foot|feet|ankle|shin|limb)(?:-|$)`)
 	iqBike            = regexp.MustCompile(`bicycle|bike|frame|wheel|crank|chain`)
@@ -70,6 +72,7 @@ func analyzePelican(text string) iqEvaluation {
 	if err != nil {
 		return result
 	}
+	backgrounds := iqStylesheetBackgrounds(doc)
 	roots := 0
 	split := false
 	var far, near, bike, rider iqLayers
@@ -102,7 +105,7 @@ func analyzePelican(text string) iqEvaluation {
 			default:
 				continue
 			}
-			if attr.Key == "class" && !inSVG && iqBackground.MatchString(attr.Val) && iqPaintsBackground(node) {
+			if attr.Key == "class" && !inSVG && iqBackground.MatchString(attr.Val) && iqPaintsBackground(node, backgrounds) {
 				split = true
 			}
 			for _, word := range strings.Fields(attr.Val) {
@@ -143,22 +146,60 @@ func analyzePelican(text string) iqEvaluation {
 	return result
 }
 
-func iqPaintsBackground(node *html.Node) bool {
+// iqStylesheetBackgrounds compiles selectors of rules that paint a background.
+// Matching the parsed DOM preserves ancestor, child and sibling restrictions.
+func iqStylesheetBackgrounds(doc *html.Node) []cascadia.Matcher {
+	var backgrounds []cascadia.Matcher
+	for node := range doc.Descendants() {
+		if node.Type != html.ElementNode || node.Data != "style" {
+			continue
+		}
+		var sheet strings.Builder
+		for child := range node.Descendants() {
+			if child.Type == html.TextNode {
+				sheet.WriteString(child.Data)
+			}
+		}
+		for _, rule := range iqStylesheetRule.FindAllStringSubmatch(sheet.String(), -1) {
+			if !iqBackgroundDeclarations(rule[2]) {
+				continue
+			}
+			if selector, err := cascadia.ParseGroup(strings.TrimSpace(rule[1])); err == nil {
+				backgrounds = append(backgrounds, selector)
+			}
+		}
+	}
+	return backgrounds
+}
+
+// iqBackgroundDeclarations reports whether declarations contain a background
+// value that paints content rather than clearing or inheriting a background.
+func iqBackgroundDeclarations(declarations string) bool {
+	for _, decl := range iqBackgroundValue.FindAllStringSubmatch(declarations, -1) {
+		switch strings.ToLower(strings.TrimSpace(decl[1])) {
+		case "none", "transparent", "initial", "unset", "inherit":
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// iqPaintsBackground distinguishes HTML scenery from layout wrappers around SVG.
+func iqPaintsBackground(node *html.Node, backgrounds []cascadia.Matcher) bool {
 	switch node.Data {
 	case "div", "section", "main", "header":
 	default:
 		return false
 	}
 	for _, attr := range node.Attr {
-		if attr.Key != "style" {
-			continue
+		if attr.Key == "style" && iqBackgroundDeclarations(attr.Val) {
+			return true
 		}
-		for _, decl := range iqBackgroundValue.FindAllStringSubmatch(attr.Val, -1) {
-			switch strings.ToLower(strings.TrimSpace(decl[1])) {
-			case "none", "transparent", "initial", "unset", "inherit":
-			default:
-				return true
-			}
+	}
+	for _, selector := range backgrounds {
+		if selector.Match(node) {
+			return true
 		}
 	}
 	hasSVG := false

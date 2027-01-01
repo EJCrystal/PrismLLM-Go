@@ -1,5 +1,6 @@
 import type { RoutingLiveCandidate, RoutingLiveTrace } from '../types/api'
 import { cooldownReasonLabel, formatCooldownRemaining } from './cooldown'
+import { cancellationLabel } from './errorMessage'
 import { skipReasonLabel } from './requestLogDisplay'
 
 export type LiveTraceTone = 'active' | 'success' | 'warning' | 'danger' | 'muted'
@@ -20,9 +21,7 @@ export function liveTraceActive(trace: Pick<RoutingLiveTrace, 'state' | 'finishe
 
 export function liveTraceOutcome(trace: Pick<RoutingLiveTrace, 'state' | 'finishedAt' | 'statusCode' | 'errorCode' | 'attempts'>): 'active' | 'success' | 'recovered' | 'failed' | 'cancelled' {
   if (liveTraceActive(trace)) return 'active'
-  if (trace.state === 'cancelled' || trace.errorCode === 'client_disconnect' || trace.errorCode === 'client_cancelled' || trace.statusCode === 499) {
-    return 'cancelled'
-  }
+  if (cancellationLabel(trace.errorCode, trace.statusCode, trace.state)) return 'cancelled'
   if (trace.state === 'failed' || (trace.statusCode ?? 0) >= 400 || trace.errorCode) return 'failed'
   const failedAttempts = trace.attempts.filter(attempt => attempt.state === 'failed' || (attempt.statusCode ?? 0) >= 400 || attempt.errorCode)
   if (failedAttempts.length > 0 || trace.attempts.length > 1) return 'recovered'
@@ -36,6 +35,30 @@ export function liveTraceStatusLabel(trace: Pick<RoutingLiveTrace, 'state' | 'fi
   if (outcome === 'recovered') return '重试成功'
   if (outcome === 'failed') return '失败'
   return '成功'
+}
+
+/** 根据实际尝试和路由快照解释路径，不从评分推测跳过原因或显示凭据名称。 */
+export function liveTraceDiagnosis(trace: RoutingLiveTrace): string {
+  const parts: string[] = []
+  const first = trace.attempts[0]
+  const matches = (attempt: typeof first) => (candidate: typeof trace.candidates[number]) =>
+    candidate.channelId === attempt.channelId && candidate.credentialId === attempt.credentialId && candidate.upstreamModel === attempt.upstreamModel
+  const fallback = (attempt: typeof first) => trace.fallbackCandidates?.some(matches(attempt))
+  const rank = first && !fallback(first) ? (trace.candidates ?? []).findIndex(matches(first)) : -1
+  if (rank >= 0) parts.push('首试常规候选第 ' + (rank + 1) + ' 位')
+  if (trace.skipped.length) {
+    const reasons = [...new Set(trace.skipped.map(skip => skipReasonLabel(skip.reason)).filter(Boolean))]
+    parts.push('跳过 ' + trace.skipped.length + ' 次' + (reasons.length ? '（' + reasons.slice(0, 2).join('、') + (reasons.length > 2 ? '等' : '') + '）' : ''))
+  }
+  const switches = trace.attempts.filter(attempt => attempt.failoverFromIndex != null || attempt.failoverReason).length
+  if (switches) parts.push('故障切换 ' + switches + ' 次')
+  else if (trace.attempts.length > 1) parts.push('尝试 ' + trace.attempts.length + ' 次')
+  if (trace.attempts.some(fallback)) {
+    parts.push('使用冷却兜底')
+  }
+  if (!first && !liveTraceActive(trace)) parts.push('未发起上游调用')
+  parts.push(trace.state === 'attempting' ? '正在请求上游' : liveTraceStatusLabel(trace))
+  return parts.join('，') + '。'
 }
 
 export function liveTraceTone(trace: Pick<RoutingLiveTrace, 'state' | 'finishedAt' | 'statusCode' | 'errorCode' | 'attempts'>): LiveTraceTone {
@@ -62,6 +85,11 @@ export function liveTraceSpeed(trace: Pick<RoutingLiveTrace, 'state' | 'finished
   return generation > 0 ? output * 1000 / generation : null
 }
 
+export function liveCandidateState(candidate: Pick<RoutingLiveCandidate, 'state' | 'lastStatusCode' | 'lastErrorCode'>): string {
+  if (candidate.state === 'failed' && cancellationLabel(candidate.lastErrorCode, candidate.lastStatusCode)) return 'cancelled'
+  return candidate.state
+}
+
 export function liveCandidateStatus(candidate: Pick<RoutingLiveCandidate, 'state' | 'activeRequests' | 'cooldownUntil' | 'cooldownReason' | 'skipReason' | 'lastStatusCode' | 'lastErrorCode'>, now: number): LiveStatus {
   if (candidate.activeRequests > 0 || candidate.state === 'active') {
     return { label: '回答中', tone: 'active', detail: candidate.activeRequests > 1 ? `${candidate.activeRequests} 个在途` : '' }
@@ -77,6 +105,9 @@ export function liveCandidateStatus(candidate: Pick<RoutingLiveCandidate, 'state
   }
   if (candidate.state === 'skipped') {
     return { label: '已跳过', tone: 'warning', detail: skipReasonLabel(candidate.skipReason) || '' }
+  }
+  if (liveCandidateState(candidate) === 'cancelled') {
+    return { label: '已取消', tone: 'warning', detail: cancellationLabel(candidate.lastErrorCode, candidate.lastStatusCode) }
   }
   if (candidate.state === 'failed') {
     const detail = [
@@ -163,6 +194,7 @@ export function liveSourceName(trace: Pick<RoutingLiveTrace, 'clientKeyId' | 'cl
 
 export function liveAttemptTone(attempt: Pick<RoutingLiveTrace['attempts'][number], 'state' | 'statusCode' | 'errorCode'>): LiveTraceTone {
   if (attempt.state === 'active') return 'active'
+  if (cancellationLabel(attempt.errorCode, attempt.statusCode, attempt.state)) return 'warning'
   if (attempt.state === 'failed' || (attempt.statusCode ?? 0) >= 400 || attempt.errorCode) return 'danger'
   return 'success'
 }
